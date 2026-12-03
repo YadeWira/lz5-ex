@@ -1139,7 +1139,11 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
         DISPLAYLEVEL(4,"Using stdout for output\n");
         if (g_verifyStdout && g_verifyEnabled) {
             *pfoutput = tmpfile();   /* buffer to verify before emitting */
-            if (*pfoutput != NULL) g_verifyStdoutFile = *pfoutput;
+            if (*pfoutput != NULL) {
+                g_verifyStdoutFile = *pfoutput;
+                SET_BINARY_MODE(*pfoutput);
+            }
+            SET_BINARY_MODE(stdout); /* the verified copy is emitted later */
         } else {
             *pfoutput = stdout;
             SET_BINARY_MODE(stdout);

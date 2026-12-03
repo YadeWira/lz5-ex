@@ -302,7 +302,7 @@ check "--no-sync round trip"                  sh -c '"$0" -q --no-sync -f a text
 check "--clean-temps runs"                    "$LZ5" -q --clean-temps
 check "--help exits 0"                        sh -c '"$0" --help >/dev/null 2>&1' "$LZ5"
 refuse "a directory input is refused"         sh -c '"$0" -q . >/dev/null 2>&1' "$LZ5"
-check "empty stdin is a valid empty frame"    sh -c '"$0" </dev/null | "$0" -d | wc -c | grep -qx 0' "$LZ5"
+check "empty stdin is a valid empty frame"    sh -c '"$0" </dev/null | "$0" -d | wc -c | tr -d " " | grep -qx 0' "$LZ5"
 refuse "a -m with -o is a usage error"        "$LZ5" a -m -o nope text rand
 head -c 6 cmd.lz5 > broken.lz5
 rm -f cmd
