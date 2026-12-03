@@ -246,7 +246,12 @@ test-lz5-basic: lz5 datagen
 
 test-lz5: lz5 datagen test-lz5-basic test-lz5-multiple test-lz5-sparse test-lz5-contentSize test-lz5-frame-concatenation
 	@echo "\n ---- test pass-through ----"
-	./datagen | ./lz5 -tf
+	./datagen -s1 -g1M > tmpPass
+	./lz5 -q -f -d tmpPass tmpPassOut
+	diff -s tmpPass tmpPassOut
+	! ./lz5 -qq -t tmpPass
+	./datagen -s1 -g1M | ./lz5 -q | ./lz5 -q -d | diff -s - tmpPass
+	@rm -f tmpPass tmpPassOut
 
 test-interop-32-64: lz5 lz5_32 datagen
 	@echo "\n ---- test interoperability 32-bits -vs- 64 bits ----"

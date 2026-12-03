@@ -96,7 +96,24 @@ cp t.lz5 trunc.lz5
 head -c $(( $(wc -c < t.lz5) - 10 )) t.lz5 > trunc.lz5
 refuse "-t rejects a truncated frame"     "$LZ5" -q -t trunc.lz5
 refuse "-d rejects a truncated frame"     "$LZ5" -q -f -d trunc.lz5 x.out
+check "a failed decode keeps the existing output intact" same x.out text
+refuse "-d rejects a truncated frame to a new name" "$LZ5" -q -f -d trunc.lz5 no.out
+check "a failed decode leaves no new output file" sh -c '! ls no.out 2>/dev/null'
 check "-t writes no file"                 sh -c '! ls t 2>/dev/null'
+
+# --- output safety: never write over the input; writes are atomic ---
+cp text safe.src
+refuse "-f refuses to overwrite its input"       "$LZ5" -q -f safe.src safe.src
+check "... and the input is intact"              same safe.src text
+ln -s safe.src safe.link
+refuse "-f refuses a symlink to the input"       "$LZ5" -q -f safe.src safe.link
+check "... and the symlink is untouched"         same safe.link text
+ln safe.src safe.hard
+refuse "-f refuses a hard link to the input"     "$LZ5" -q -f safe.src safe.hard
+check "... and the hard link is untouched"       same safe.hard text
+cp text safe.in
+refuse "-f refuses stdin redirected from the output" sh -c '"$0" -q -f - safe.in < safe.in' "$LZ5"
+check "... and the redirected file is intact"    same safe.in text
 
 # --- -c --stdout --to-stdout, '-', stdin, stdout, null ---
 "$LZ5" -c text > s.lz5;  "$LZ5" -d -c s.lz5 > s.out
@@ -265,6 +282,8 @@ if script -qec true /dev/null >/dev/null 2>&1; then
     tty "'$LZ5' < /dev/tty; echo rc=\$?"
     check "lz5 refuses to read from the console"   grep -q "refusing to read from a console" tty.log
 fi
+
+check "no temporary output is left behind" sh -c '! ls ./*.tmp.* 2>/dev/null'
 
 echo
 echo "checks: $((pass+fail))   failures: $fail"

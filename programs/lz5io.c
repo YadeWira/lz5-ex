@@ -70,6 +70,7 @@
 #include <stdio.h>     /* fprintf, fopen, fread, stdin, stdout, fflush, getchar */
 #include <stdlib.h>    /* malloc, free */
 #include <string.h>    /* strcmp, strlen */
+#include <signal.h>    /* signal, raise */
 #include <time.h>      /* clock */
 #include <sys/types.h> /* stat64 */
 #include <sys/stat.h>  /* stat64 */
@@ -77,6 +78,14 @@
 #include "lz5.h"       /* still required for legacy format */
 #include "lz5hc.h"     /* still required for legacy format */
 #include "lz5frame.h"
+
+#if defined(_WIN32)
+#  include <windows.h>   /* MoveFileExA, GetFileInformationByHandle */
+#  include <io.h>        /* _commit, _fileno */
+#else
+#  include <unistd.h>    /* fsync, close */
+#  include <fcntl.h>     /* open */
+#endif
 
 
 
@@ -141,6 +150,57 @@ static int g_testOnly = 0;   /* output is nulmark: -t, or 'null' */
 static const int minBlockSizeID = 1;
 static const int maxBlockSizeID = 7;
 
+/* Name of the pending temporary output, if any. File outputs are written to
+ * a temporary in the same directory and renamed into place only on success,
+ * so an interrupted or failed run never leaves a truncated final file. */
+static char* g_tempFileName = NULL;
+static FILE* g_tempOutputFile = NULL;   /* open handle of the temporary, if any */
+
+static void LZ5IO_discardTempFile(void)
+{
+    if (g_tempOutputFile != NULL) {
+        /* Windows cannot remove an open file: close it first. */
+        fclose(g_tempOutputFile);
+        g_tempOutputFile = NULL;
+    }
+    if (g_tempFileName != NULL) {
+        remove(g_tempFileName);
+        free(g_tempFileName);
+        g_tempFileName = NULL;
+    }
+}
+
+/* Remove the pending temporary before dying, then let the signal do its
+ * normal job: SIGPIPE still ends with 141, Ctrl+C with 130, and so on. */
+static void LZ5IO_signalHandler(int sig)
+{
+    if (g_tempFileName != NULL) {
+#if defined(_WIN32)
+        DeleteFileA(g_tempFileName);
+#else
+        unlink(g_tempFileName);
+#endif
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void LZ5IO_installSignalHandlers(void)
+{
+#if defined(_WIN32)
+    static const int signals[] = { SIGINT, SIGTERM };
+#else
+    static const int signals[] = { SIGINT, SIGTERM, SIGHUP, SIGPIPE };
+#endif
+    static int done = 0;
+    size_t i;
+    if (done) return;
+    done = 1;
+    for (i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)
+        (void)signal(signals[i], LZ5IO_signalHandler);
+    (void)atexit(LZ5IO_discardTempFile);
+}
+
 
 /**************************************
 *  Exceptions
@@ -153,6 +213,7 @@ static const int maxBlockSizeID = 7;
     DISPLAYLEVEL(1, "Error %i : ", error);                                \
     DISPLAYLEVEL(1, __VA_ARGS__);                                         \
     DISPLAYLEVEL(1, "\n");                                                \
+    LZ5IO_discardTempFile();                                              \
     exit(error);                                                          \
 }
 
@@ -257,6 +318,219 @@ static int LZ5IO_GetBlockSize_FromBlockId (int id) { /*printf("LZ5IO_GetBlockSiz
 static int LZ5IO_isSkippableMagicNumber(unsigned int magic) { return (magic & LZ5IO_SKIPPABLEMASK) == LZ5IO_SKIPPABLE0; }
 
 
+/* Return 1 if both names designate the same file (same inode).
+ * Symlinks are followed and hard links count as the same file, so writing to
+ * a second name of the input would still destroy the input. */
+static int LZ5IO_sameFile(const char* fileName1, const char* fileName2)
+{
+#if defined(_WIN32)
+    HANDLE h1, h2;
+    BY_HANDLE_FILE_INFORMATION i1, i2;
+    int same = 0;
+    h1 = CreateFileA(fileName1, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h1 == INVALID_HANDLE_VALUE) return 0;
+    h2 = CreateFileA(fileName2, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h2 != INVALID_HANDLE_VALUE) {
+        if (GetFileInformationByHandle(h1, &i1) && GetFileInformationByHandle(h2, &i2))
+            same = (i1.dwVolumeSerialNumber == i2.dwVolumeSerialNumber)
+                && (i1.nFileIndexHigh == i2.nFileIndexHigh)
+                && (i1.nFileIndexLow == i2.nFileIndexLow);
+        CloseHandle(h2);
+    }
+    CloseHandle(h1);
+    return same;
+#else
+    struct stat s1, s2;
+    if (stat(fileName1, &s1) != 0) return 0;
+    if (stat(fileName2, &s2) != 0) return 0;
+    return (s1.st_dev == s2.st_dev) && (s1.st_ino == s2.st_ino);
+#endif
+}
+
+
+/* Return 1 if stdin is redirected from the same file as fileName. */
+static int LZ5IO_stdinSameFile(const char* fileName)
+{
+#if defined(_WIN32)
+    HANDLE h1 = (HANDLE)_get_osfhandle(_fileno(stdin));
+    HANDLE h2;
+    BY_HANDLE_FILE_INFORMATION i1, i2;
+    int same = 0;
+    if (h1 == INVALID_HANDLE_VALUE) return 0;
+    h2 = CreateFileA(fileName, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h2 == INVALID_HANDLE_VALUE) return 0;
+    if (GetFileInformationByHandle(h1, &i1) && GetFileInformationByHandle(h2, &i2))
+        same = (i1.dwVolumeSerialNumber == i2.dwVolumeSerialNumber)
+            && (i1.nFileIndexHigh == i2.nFileIndexHigh)
+            && (i1.nFileIndexLow == i2.nFileIndexLow)
+            && !(i1.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            && !(i2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    CloseHandle(h2);
+    return same;
+#else
+    struct stat s1, s2;
+    if (fstat(fileno(stdin), &s1) != 0) return 0;
+    if (stat(fileName, &s2) != 0) return 0;
+    return S_ISREG(s1.st_mode) && (s1.st_dev == s2.st_dev) && (s1.st_ino == s2.st_ino);
+#endif
+}
+
+
+static int LZ5IO_fileExists(const char* fileName)
+{
+#if defined(_WIN32)
+    return GetFileAttributesA(fileName) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat s;
+    return stat(fileName, &s) == 0;
+#endif
+}
+
+
+/* Return 1 for a regular file (or a Windows file-like object). Devices,
+ * FIFOs and directories are written directly, without the temporary. */
+static int LZ5IO_isRegularFile(const char* fileName)
+{
+#if defined(_WIN32)
+    DWORD const attr = GetFileAttributesA(fileName);
+    return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat s;
+    return (stat(fileName, &s) == 0) && S_ISREG(s.st_mode);
+#endif
+}
+
+
+/* Return 1 for a symbolic link (or Windows reparse point). Writing through it
+ * keeps the old behaviour and does not turn /dev/stdout or /proc/self/fd/N
+ * into a temporary in an unwritable directory. */
+static int LZ5IO_isSymlink(const char* fileName)
+{
+#if defined(_WIN32)
+    DWORD const attr = GetFileAttributesA(fileName);
+    return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    struct stat s;
+    return (lstat(fileName, &s) == 0) && S_ISLNK(s.st_mode);
+#endif
+}
+
+
+#if !defined(_WIN32)
+/* Best effort: persist the directory entry of a renamed file. */
+static void LZ5IO_syncDir(const char* fileName)
+{
+    const char* slash = strrchr(fileName, '/');
+    char* dir;
+    int fd;
+    if (slash == NULL) {
+        dir = (char*)malloc(2);
+        if (dir == NULL) return;
+        strcpy(dir, ".");
+    } else if (slash == fileName) {
+        dir = (char*)malloc(2);
+        if (dir == NULL) return;
+        strcpy(dir, "/");
+    } else {
+        size_t const len = (size_t)(slash - fileName);
+        dir = (char*)malloc(len + 1);
+        if (dir == NULL) return;
+        memcpy(dir, fileName, len);
+        dir[len] = '\0';
+    }
+    fd = open(dir, O_RDONLY);
+    if (fd >= 0) {
+        (void)fsync(fd);
+        close(fd);
+    }
+    free(dir);
+}
+#endif
+
+
+/* Create the temporary file that will be renamed over dstName on success.
+ * It lives in the same directory, so the final rename is atomic. */
+static FILE* LZ5IO_openTempFile(const char* dstName)
+{
+    static const char suffix[] = ".tmp.XXXXXX";
+    size_t const dstLen = strlen(dstName);
+    char* tempName = (char*)malloc(dstLen + sizeof(suffix));
+    FILE* f = NULL;
+    if (tempName == NULL) return NULL;
+    memcpy(tempName, dstName, dstLen);
+    memcpy(tempName + dstLen, suffix, sizeof(suffix));
+    LZ5IO_installSignalHandlers();
+    g_tempFileName = tempName;   /* registered before creation: a signal cannot leak it */
+#if defined(_WIN32)
+    if (_mktemp_s(tempName, dstLen + sizeof(suffix)) == 0) {
+        f = fopen(tempName, "wb");
+    }
+#else
+    {
+        int const fd = mkstemp(tempName);
+        if (fd >= 0) {
+            mode_t const mask = umask(0);
+            umask(mask);
+            (void)fchmod(fd, (mode_t)(0666 & ~mask));
+            f = fdopen(fd, "wb");
+            if (f == NULL) close(fd);
+        }
+    }
+#endif
+    if (f == NULL) {
+        LZ5IO_discardTempFile();
+        return NULL;
+    }
+    g_tempOutputFile = f;
+    return f;
+}
+
+
+/* Close an output stream. For file outputs the data went to a temporary,
+ * which is flushed, synced and renamed into place only if success is set. */
+static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
+{
+    int err;
+    if (g_tempFileName == NULL)   /* stdout or nul device */
+        return fclose(f);
+
+    if (success) {
+        if (fflush(f) != 0) success = 0;
+#if defined(_WIN32)
+        if (success && _commit(_fileno(f)) != 0) success = 0;
+#else
+        if (success && fsync(fileno(f)) != 0) success = 0;
+#endif
+    }
+    err = fclose(f);
+    g_tempOutputFile = NULL;
+    if (success && err != 0) success = 0;
+
+    if (!success) {
+        LZ5IO_discardTempFile();
+        return 1;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(g_tempFileName, dstName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        LZ5IO_discardTempFile();
+        return 1;
+    }
+#else
+    if (rename(g_tempFileName, dstName) != 0) {
+        LZ5IO_discardTempFile();
+        return 1;
+    }
+    LZ5IO_syncDir(dstName);
+#endif
+    free(g_tempFileName);
+    g_tempFileName = NULL;
+    return 0;
+}
+
+
 static int LZ5IO_getFiles(const char* input_filename, const char* output_filename, FILE** pfinput, FILE** pfoutput)
 {
 
@@ -288,15 +562,23 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
             DISPLAYLEVEL(4, "Sparse File Support is automatically disabled on stdout ; try --sparse \n");
         }
     }
+    else if (!strcmp(output_filename, nulmark))
+    {
+        /* -t and 'null': no file is produced, open the nul device */
+        *pfoutput = fopen( output_filename, "wb" );
+    }
     else
     {
+        /* Refuse to write over the input, even with -f, also via symlink, hard
+         * link, or stdin redirected from the same file. */
+        if (strcmp(input_filename, stdinmark)
+              ? LZ5IO_sameFile(input_filename, output_filename)
+              : LZ5IO_stdinSameFile(output_filename))
+            EXM_THROW(1, "Refusing to overwrite the input file : %s", output_filename);
+
         /* Check if destination file already exists */
-        *pfoutput=0;
-        /* strcmp, not a pointer compare: lz5cli.c and lz5io.c each have their own nulmark */
-        if (strcmp(output_filename, nulmark)) *pfoutput = fopen( output_filename, "rb" );
-        if (*pfoutput!=0)
+        if (LZ5IO_fileExists(output_filename))
         {
-            fclose(*pfoutput);
             if (!g_overwrite)
             {
                 int ch = 'Y';
@@ -308,7 +590,11 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
                 if ((ch!='Y') && (ch!='y')) EXM_THROW(12, "No. Operation aborted : %s already exists", output_filename);
             }
         }
-        *pfoutput = fopen( output_filename, "wb" );
+        if (LZ5IO_fileExists(output_filename)
+              && (!LZ5IO_isRegularFile(output_filename) || LZ5IO_isSymlink(output_filename)))
+            *pfoutput = fopen( output_filename, "wb" );   /* device, FIFO or symlink: write directly */
+        else
+            *pfoutput = LZ5IO_openTempFile(output_filename);
     }
 
     if (*pfoutput==0) EXM_THROW(13, "Pb opening %s", output_filename);
@@ -474,9 +760,10 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
         compressedfilesize += headerSize;
     }
 
-    /* Release files */
+    /* Release files (output is flushed, synced and renamed into place) */
     fclose (srcFile);
-    fclose (dstFile);
+    if (LZ5IO_closeOutput(dstFile, dstFileName, 1))
+        EXM_THROW(35, "Write error : cannot finalize %s", dstFileName);
 
     /* Final Status */
     DISPLAYLEVEL(2, "\r%79s\r", "");
@@ -862,9 +1149,10 @@ static int LZ5IO_decompressFile_extRess(dRess_t ress, const char* input_filename
     DISPLAYLEVEL(2, "\r%79s\r", "");
     DISPLAYLEVEL(2, "Successfully decoded %llu bytes \n", filesize);
 
-    /* Close */
+    /* Close (output is flushed, synced and renamed into place) */
     fclose(finput);
-    fclose(foutput);
+    if (LZ5IO_closeOutput(foutput, output_filename, 1))
+        EXM_THROW(35, "Write error : cannot finalize %s", output_filename);
 
     return 0;
 }
