@@ -595,7 +595,7 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
                 DISPLAYLEVEL(2, "Warning : %s already exists\n", output_filename);
                 if ((g_displayLevel <= 1) || (*pfinput == stdin) || !LZ5IO_stdinIsTTY())
                     EXM_THROW(11, "Operation aborted : %s already exists", output_filename);   /* No interaction possible */
-                DISPLAYLEVEL(2, "Overwrite ? (Y/n) : ");
+                DISPLAYLEVEL(2, "Overwrite ? (y/N) : ");
                 ch = getchar();
                 if ((ch != 'Y') && (ch != 'y'))
                     EXM_THROW(12, "No. Operation aborted : %s already exists", output_filename);
