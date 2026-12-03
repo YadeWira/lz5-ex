@@ -1,71 +1,107 @@
-lz5-ex
-=========================
+# lz5-ex
 
-**lz5-ex** is the extended line of [LZ5]: the LZ5 1.5.x code base, kept alive and made
-faster, with the original API and the original block and frame formats unchanged.
-
-- **Drop-in compatible.** The same `LZ5_*` functions, header names and `liblz5.so.1`.
-  Streams written by lz5-ex decode with LZ5 1.5.0 and the other way round, at every
-  level.
-- **Better than LZ5 1.5.0 at every level** on the Silesia corpus: the same size or
-  smaller output, faster decompression and faster compression (table below).
-- **Safer.** Buffer overruns and over-reads inherited from 1.5.0 are fixed and covered
-  by tests (`tests/`).
-- **Ready-made binaries** for Linux, macOS and Windows on the [releases] page, each
-  checked by CI before it is attached.
+**The extended line of [LZ5]**: the LZ5 1.5.x code base, kept alive and made faster,
+with the original API and the original block and frame formats unchanged. Lossless.
 
 | Component | Status |
 |---|---|
 | CI | [![CI][ciBadge]][ciLink] |
 | Latest release | [![Release][relBadge]][relLink] |
 
-**Documentation is in the [wiki]**: [getting started][wGS], [compression
-levels][wCL], [library API][wAPI], [compatibility][wCompat], [benchmarks][wBench],
-[safety fixes][wSafe] and [testing][wTest]. What changed in each release is in
-[`NEWS`](NEWS).
+```sh
+lz5 -9 file            # -> file.lz5
+lz5 -d file.lz5        # -> file
+```
 
-[LZ5]: https://github.com/inikep/lz5
-[releases]: https://github.com/YadeWira/lz5-ex/releases
-[ciBadge]: https://github.com/YadeWira/lz5-ex/actions/workflows/ci.yml/badge.svg "Continuous Integration"
-[ciLink]: https://github.com/YadeWira/lz5-ex/actions/workflows/ci.yml
-[relBadge]: https://img.shields.io/github/v/release/YadeWira/lz5-ex "Latest release"
-[relLink]: https://github.com/YadeWira/lz5-ex/releases/latest
-[wiki]: https://github.com/YadeWira/lz5-ex/wiki
-[wGS]: https://github.com/YadeWira/lz5-ex/wiki/Getting-Started
-[wCL]: https://github.com/YadeWira/lz5-ex/wiki/Compression-Levels
-[wAPI]: https://github.com/YadeWira/lz5-ex/wiki/Library-API
-[wCompat]: https://github.com/YadeWira/lz5-ex/wiki/Compatibility
-[wBench]: https://github.com/YadeWira/lz5-ex/wiki/Benchmarks
-[wSafe]: https://github.com/YadeWira/lz5-ex/wiki/Safety-Fixes
-[wTest]: https://github.com/YadeWira/lz5-ex/wiki/Testing
+The same `LZ5_*` functions, header names and `liblz5.so.1` as LZ5 1.5.0: a program built
+against it links against lz5-ex unchanged. Streams interchange with LZ5 1.5.0 in both
+directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.5
+is faster than LZ5 1.5.0 at all 16 levels, with the same or smaller output.
 
+The `a`/`x` aliases of the common c-ex command line arrive with the next version; today
+`-z`/`-d` (and the positional form above) do the same. Documentation is in the [wiki].
 
-Quick start
--------------------------
+## What this line adds
+
+- **Drop-in compatible.** Same functions, signatures, headers and shared-library name; the
+  block and frame formats are untouched.
+- **Faster at every level** than LZ5 1.5.0 on Silesia: compression from 3% (`-11`) to 21%
+  (`-5`) faster, decompression from 17% (`-2`) to 90% (`-15`) faster. Levels 0-3 were the
+  last to be retuned, in 1.5.5.
+- **Same or smaller output at every level**, up to 2.5% smaller (`-4`/`-6`), at unchanged
+  decode speed.
+- **Safer.** Buffer overruns and over-reads inherited from 1.5.0, and the memory-safety bugs
+  found since, are fixed and covered by the regression suite, including a decoder fuzzer.
+- **Safe writes** (after 1.5.5). The output is written to a temporary file in the same
+  directory, synced and renamed into place, so an interrupted or failed run never leaves a
+  truncated `.lz5`. Writing over the input is refused even with `-f`, also through a
+  symlink or hard link.
+- **Ready-made binaries** for Linux, macOS and Windows on the [releases] page, built and
+  tested by CI before they are attached.
+
+## Compatibility
+
+The format and the API are LZ5 1.5.0's:
+
+| Item | Guarantee |
+|---|---|
+| Block and frame format | Unchanged; lz5-ex and LZ5 1.5.0 read each other's streams at every level |
+| C API / ABI | Same `LZ5_*` functions, headers, and `liblz5.so.1` |
+| Older streams | **Every stream any version of lz5-ex wrote still decodes**; LZ5 1.5.0 streams too |
+| Damaged input | Rejected with a non-zero status; the safe decoder never trusts a length or a match offset |
+
+The compressed bytes may differ from 1.5.0's: a different parser may pick different matches.
+The output is the same size or smaller over a corpus (a single file can be slightly larger).
+There is no multithreading: the same input, level and pointer size give the same bytes.
+32-bit and 64-bit builds may choose different matches, and both are valid and interoperable.
+Details in [Compatibility and format][wCompat].
+
+## Install
+
+Release archives, one executable each and no external dependencies, plus `SHA256SUMS`:
+
+- `lz5-ex-<version>-linux-x86_64.tar.gz`, `-linux-i386.tar.gz`, `-linux-arm64.tar.gz`
+- `lz5-ex-<version>-macos-arm64.tar.gz`
+- `lz5-ex-<version>-windows-x64.zip`, `-windows-x86.zip`
+
+Download the archive and `SHA256SUMS` into the same directory, then:
 
 ```sh
-make                      # lib/liblz5.{a,so} and programs/lz5
-make -C tests test        # regression tests
-programs/lz5 -9 file      # compress to file.lz5 (levels -0 ... -15)
-programs/lz5 -d file.lz5  # decompress
+sha256sum -c --ignore-missing SHA256SUMS
+tar xzf lz5-ex-1.5.5-linux-x86_64.tar.gz
+lz5-ex-1.5.5-linux-x86_64/lz5 -V
 ```
 
-```c
-#include "lz5hc.h"
-int n = LZ5_compress_HC(src, dst, srcSize, LZ5_compressBound(srcSize), 9);
-int m = LZ5_decompress_safe(dst, out, n, srcSize);   /* negative on damaged input */
-```
+On macOS, `shasum -a 256 -c SHA256SUMS` checks the hash, and the downloaded binary is
+quarantined; after checking it: `xattr -d com.apple.quarantine lz5`. On Windows, unzip and
+run `lz5.exe`.
+See [Installing][wInstall].
 
+## Using lz5
 
-Benchmarks
--------------------------
+| Command | What it does |
+|---|---|
+| `lz5 FILE [OUT]` | compress to `FILE.lz5` (or `OUT`); level `-0` (default) |
+| `lz5 -0` ... `-15` | compression level; higher is smaller and slower |
+| `lz5 -d FILE[.lz5]` | decompress; `-z` forces compression |
+| `lz5 -t FILE` | decompress in memory and verify; write nothing |
+| `lz5 -c FILE` | write to standard output; `-` (or `stdin`/`stdout`) for pipes |
+| `lz5 -m FILE...` | several files, each to its automatic name |
+| `lz5 -B#` | block size 1..7 = 64 KB, 256 KB, 1 MB, 4 MB, 16 MB, 64 MB, 256 MB |
+| `--no-frame-crc` | do not store the frame checksum (it is on by default) |
+| `--content-size` | store the original size in the frame header |
+| `--[no-]sparse` | sparse output on files (default on) |
+| `lz5 -f` | overwrite an existing output; never the input itself |
+| `lz5 -V`, `-h`/`-H` | version, short/long help |
 
-<!-- TABLE -->
-How small lz5-ex's output is and how fast it runs at each level, and how that compares
-with the original LZ5 1.5.0. From `-1` to `-15`, each level makes smaller files and
-compresses more slowly; `-1` is the fastest and `-15` the smallest. `-0`, the default,
-is a separate fast mode that lands between `-3` and `-4` in size. Decompression stays
-fast at every level.
+`lz5 -d -f` copies data that is not an LZ5 frame through unchanged (`-t` never does).
+Exit status: 0 success; 1 a file could not be processed or a usage error; the specific
+numeric codes of the existing modes are documented in [doc/CLI.md](doc/CLI.md); 128 + the
+signal when killed, including 141 on a broken pipe. See [Using lz5][wUsing].
+
+## Benchmarks
+
+Silesia corpus (211,938,580 bytes), one core, compared level by level with LZ5 1.5.0:
 
 |  | lz5-ex | | | compared with LZ5 1.5.0 | | |
 | :---- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -87,34 +123,83 @@ fast at every level.
 | `-14` | 31.11% | 4.8 MB/s | 1320 MB/s | same | 5% faster | 86% faster |
 | `-15` | 30.95% | 2.2 MB/s | 1345 MB/s | same | 7% faster | 90% faster |
 
-How to read it:
-- **Size** is the compressed size as a percentage of the original: 41.62% means a
-  100 MB input becomes 41.6 MB. Lower is better.
-- **Compression** and **decompression** are speeds in MB of original data per second,
-  on one core. Higher is better.
-- The last three columns compare lz5-ex with LZ5 1.5.0 at the same level: "same" means
-  identical size; "2.5% smaller" or "64% faster" are lz5-ex's gains.
+**Size** is compressed bytes as a percentage of the original; **compression** and
+**decompression** are MB of original data per second on one core. The last three columns
+compare lz5-ex with LZ5 1.5.0 at the same level.
 
 Measured on the [Silesia corpus](http://sun.aei.polsl.pl/~sdeor/index.php?page=silesia)
-(211,938,580 bytes of mixed files) with [lzbench](https://github.com/inikep/lzbench)
-2.4.1, one core of an Intel Xeon E5-2697A v4 @ 2.60 GHz, GCC 14.2.0. LZ5 1.5.0 ran in
-the same harness, interleaved with lz5-ex level by level (three rounds, median speed).
-The figures are from lz5-ex 1.5.5, which sped up levels 0-3; levels 4-15 and the
-decoder loop are unchanged since 1.5.2.
+(211,938,580 bytes of mixed files) with [lzbench](https://github.com/inikep/lzbench) 2.4.1,
+one core of an Intel Xeon E5-2697A v4 @ 2.60 GHz, GCC 14.2.0, November 2026. LZ5 1.5.0 ran
+in the same harness, interleaved level by level (three rounds, median speed). The figures
+are from lz5-ex 1.5.5; levels 4-15 and the decoder loop are unchanged since 1.5.2. Other
+compressors, per-level 1.5.0 figures and the scripts are in [Benchmarks][wBench].
 
-The other compressors (zstd, lz4, brotli, xz, ...), the per-level 1.5.0 figures and how
-to reproduce the runs are on the wiki's [benchmarks][wBench] page.
-<!-- /TABLE -->
+## Library
 
+```c
+#include "lz5hc.h"
+int n = LZ5_compress_HC(src, dst, srcSize, LZ5_compressBound(srcSize), 9);
+int m = LZ5_decompress_safe(dst, out, n, srcSize);   /* negative on damaged input */
+```
 
-License
--------------------------
+The block, HC, streaming and frame APIs are LZ5 1.5.0's. Full reference, threads and error
+handling in [Library API][wAPI].
 
-The library (`lib/`) is BSD 2-clause; the command line tools (`programs/`) are GPLv2.
-See `lib/LICENSE` and `programs/COPYING`. The block and frame formats are specified in
+## Safety and robustness
+
+| Case | What lz5-ex does |
+|---|---|
+| Corrupt or truncated frame | rejected with a non-zero exit; no crash, no out-of-bounds access |
+| Damaged input fuzzing | `tests/test_decode_fuzz` under ASan+UBSan in CI |
+| Interrupted write (Ctrl+C, disk full, kill) | at most a temporary file is left; the final name is never truncated (after 1.5.5) |
+| Output is the input (same name, symlink, hard link, stdin redirect) | refused with exit 1, also with `-f` (after 1.5.5) |
+| Frame checksum | stored by default and checked by `-t` and `-d` |
+
+What it does not do: repair a damaged stream, authenticate its origin, or encrypt anything.
+The block API needs no allocation and the library has no threads and no global state; the
+HC and frame APIs allocate their own tables and contexts. Where to report a bug and what to
+include: [FAQ][wFAQ]. Details in [Safety and robustness][wSafe].
+
+## Building
+
+A C99 compiler and `make`; no external dependencies.
+
+```sh
+make                                   # lib/liblz5.{a,so} and programs/lz5
+make -C tests test                     # regression, streaming, decoder fuzzer, bounds
+bash tests/test_cli.sh programs/lz5    # every command-line option
+make -C programs lz5_32                # 32-bit build, when the toolchain has -m32
+```
+
+`make -C tests test MOREFLAGS="-g -fsanitize=address,undefined"` runs the same tests under
+the sanitizers. Cross builds for ARM64 use `aarch64-linux-gnu-gcc` as in CI. See
+[Building][wBuild] and [Testing][wTest].
+
+## License
+
+The library (`lib/`) is BSD 2-clause; the command-line tools (`programs/`) are GPLv2. See
+`lib/LICENSE` and `programs/COPYING`. The formats are specified in
 [lz5_Block_format.md](lz5_Block_format.md) and [lz5_Frame_format.md](lz5_Frame_format.md).
 
 LZ5 was created by Przemysław Skibiński from LZ4 by Yann Collet. It was later renamed and
 continued as [Lizard](https://github.com/inikep/lizard), with a different format; lz5-ex
-stays on the LZ5 format and API. The original LZ5 introduction and its 2015 benchmark
-are kept on the wiki's [History](https://github.com/YadeWira/lz5-ex/wiki/History) page.
+stays on the LZ5 format and API. The original LZ5 introduction and its 2015 benchmark are
+kept on the wiki's [History][wHistory] page.
+
+[LZ5]: https://github.com/inikep/lz5
+[releases]: https://github.com/YadeWira/lz5-ex/releases
+[ciBadge]: https://github.com/YadeWira/lz5-ex/actions/workflows/ci.yml/badge.svg "Continuous Integration"
+[ciLink]: https://github.com/YadeWira/lz5-ex/actions/workflows/ci.yml
+[relBadge]: https://img.shields.io/github/v/release/YadeWira/lz5-ex "Latest release"
+[relLink]: https://github.com/YadeWira/lz5-ex/releases/latest
+[wiki]: https://github.com/YadeWira/lz5-ex/wiki
+[wInstall]: https://github.com/YadeWira/lz5-ex/wiki/Installing
+[wUsing]: https://github.com/YadeWira/lz5-ex/wiki/Using-lz5
+[wAPI]: https://github.com/YadeWira/lz5-ex/wiki/Library-API
+[wCompat]: https://github.com/YadeWira/lz5-ex/wiki/Compatibility-and-format
+[wBench]: https://github.com/YadeWira/lz5-ex/wiki/Benchmarks
+[wSafe]: https://github.com/YadeWira/lz5-ex/wiki/Safety-and-robustness
+[wBuild]: https://github.com/YadeWira/lz5-ex/wiki/Building
+[wTest]: https://github.com/YadeWira/lz5-ex/wiki/Testing
+[wFAQ]: https://github.com/YadeWira/lz5-ex/wiki/FAQ
+[wHistory]: https://github.com/YadeWira/lz5-ex/wiki/History
