@@ -60,7 +60,7 @@ mkdir -p "$STAGE"
 
 # Only files under version control ship, so build artefacts (programs/lz5,
 # the test binaries, objects, libraries) cannot leak into the tarball.
-git ls-files -z lib programs tests projects .github Makefile NEWS README.md \
+git ls-files -z lib programs tests projects .github doc Makefile NEWS README.md \
     lz5_Block_format.md lz5_Frame_format.md | xargs -0 cp --parents -t "$STAGE"
 
 # Licences: lib/ is BSD (lib/LICENSE), programs/ is GPLv2 (programs/COPYING).

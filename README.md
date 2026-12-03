@@ -15,7 +15,7 @@ lz5 -d file.lz5        # -> file
 
 The same `LZ5_*` functions, header names and `liblz5.so.1` as LZ5 1.5.0: a program built
 against it links against lz5-ex unchanged. Streams interchange with LZ5 1.5.0 in both
-directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.5
+directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.6
 is faster than LZ5 1.5.0 at all 16 levels, with the same or smaller output.
 
 The common c-ex command line is included: `a`, `x`, `t`, `list`, `info`, `bench` and
@@ -33,7 +33,7 @@ flags unchanged. Documentation is in the [wiki].
   decode speed.
 - **Safer.** Buffer overruns and over-reads inherited from 1.5.0, and the memory-safety bugs
   found since, are fixed and covered by the regression suite, including a decoder fuzzer.
-- **Safe writes** (after 1.5.5). The output is written to a temporary file in the same
+- **Safe writes** (since 1.5.6). The output is written to a temporary file in the same
   directory, synced and renamed into place, so an interrupted or failed run never leaves a
   truncated `.lz5`. Writing over the input is refused even with `-f`, also through a
   symlink or hard link. `a` decodes its own output and compares it with the source before
@@ -70,13 +70,13 @@ Download the archive and `SHA256SUMS` into the same directory, then:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf lz5-ex-1.5.5-linux-x86_64.tar.gz
-lz5-ex-1.5.5-linux-x86_64/lz5 -V
+tar xzf lz5-ex-1.5.6-linux-x86_64.tar.gz
+lz5-ex-1.5.6-linux-x86_64/lz5 -V
 ```
 
 On macOS, `shasum -a 256 -c --ignore-missing SHA256SUMS` checks the hash, and the
 downloaded binary is quarantined; after checking it:
-`xattr -d com.apple.quarantine lz5-ex-1.5.5-macos-arm64/lz5`. On Windows, unzip and run
+`xattr -d com.apple.quarantine lz5-ex-1.5.6-macos-arm64/lz5`. On Windows, unzip and run
 `lz5.exe`.
 See [Installing][wInstall].
 
@@ -144,7 +144,8 @@ Measured on the [Silesia corpus](http://sun.aei.polsl.pl/~sdeor/index.php?page=s
 (211,938,580 bytes of mixed files) with [lzbench](https://github.com/inikep/lzbench) 2.4.1,
 one core of an Intel Xeon E5-2697A v4 @ 2.60 GHz, GCC 14.2.0, November 2026. LZ5 1.5.0 ran
 in the same harness, interleaved level by level (three rounds, median speed). The figures
-are from lz5-ex 1.5.5; levels 4-15 and the decoder loop are unchanged since 1.5.2. Other
+are from lz5-ex 1.5.5; levels 4-15 and the decoder loop are unchanged since 1.5.2, and the
+codec is unchanged in 1.5.6. Other
 compressors, per-level 1.5.0 figures and the scripts are in [Benchmarks][wBench].
 
 ## Library
@@ -164,8 +165,8 @@ handling in [Library API][wAPI].
 |---|---|
 | Corrupt or truncated frame | rejected with a non-zero exit; no crash, no out-of-bounds access |
 | Damaged input fuzzing | `tests/test_decode_fuzz` under ASan+UBSan in CI |
-| Interrupted write (Ctrl+C, disk full, kill) | at most a temporary file is left; the final name is never truncated (after 1.5.5) |
-| Output is the input (same name, symlink, hard link, stdin redirect) | refused with exit 1, also with `-f` (after 1.5.5) |
+| Interrupted write (Ctrl+C, disk full, kill) | at most a temporary file is left; the final name is never truncated (since 1.5.6) |
+| Output is the input (same name, symlink, hard link, stdin redirect) | refused with exit 1, also with `-f` (since 1.5.6) |
 | Frame checksum | stored by default and checked by `-t` and `-d` |
 
 What it does not do: repair a damaged stream, authenticate its origin, or encrypt anything.

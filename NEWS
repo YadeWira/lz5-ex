@@ -1,3 +1,33 @@
+lz5-ex v1.5.6
+Command-line and maintenance release. The format, the library API and every
+compressed byte are unchanged.
+
+Command line (the existing flags and numeric exit codes keep working):
+- the common c-ex commands are included: `a`, `x`, `t`, `list`, `info`, `bench`
+  and `selftest`, with per-command help and `--help` (which now exits 0).
+  Usage errors of the new commands exit 2, internal errors 3; the published
+  codes 11-75 are unchanged in the existing modes and in a/x/t.
+- `list` and `info` read the frame header and blocks (original size when the
+  frame stores it, compressed size, block size, checksum) and accept `--json`.
+  `selftest` runs in-memory block, HC and frame round trips.
+- `-o FILE`, `--output-dir=DIR`, `-n/--dry-run`, `--max-output=SIZE`,
+  `--max-memory=SIZE`, `--clean-temps`, `--no-sync`, `--json`,
+  `--color=auto|always|never` and `--progress=auto|always|never`.
+- `a` decodes its own temporary and compares it with the source before the
+  rename; with `--stdout` it buffers up to `--verify-max` and emits nothing if
+  verification fails. `--no-verify` turns it off.
+- file outputs are written atomically (temporary in the same directory,
+  fsync/_commit, rename, directory sync), and writing over the input is
+  refused even with `-f`, also through a symlink, a hard link or stdin
+  redirected from the output. The overwrite question only appears when stdin
+  is a terminal and defaults to no.
+- several files continue after a failure and exit 1 at the end.
+- a directory as input is refused (it used to compress as an empty frame).
+- MinGW builds set stdout to binary mode: piped output could have its line
+  endings translated and be corrupted before.
+
+Library: unchanged since v1.5.5.
+
 lz5-ex v1.5.5
 Performance release.
 

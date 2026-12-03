@@ -8,7 +8,7 @@
 #   liblz5-devel  headers + pkg-config       (BSD)
 
 Name:           lz5
-Version:        1.5.5
+Version:        1.5.6
 Release:        1%{?dist}
 Summary:        Fast and efficient LZ5 compression library
 
@@ -71,6 +71,10 @@ make -C programs DESTDIR=%{buildroot} PREFIX=/usr install
 %{_includedir}/lz5*.h
 
 %changelog
+* Thu Dec 03 2026 LZ5 maintainers <lz5@example.org> - 1.5.6-1
+- Command-line release: common c-ex commands (a, x, t, list, info, bench,
+  selftest), atomic writes, refusal to write over the input, verification
+  before publishing. Format, API and compressed bytes unchanged. See NEWS.
 * Sun Nov 08 2026 LZ5 maintainers <lz5@example.org> - 1.5.5-1
 - Performance release: levels 0-3 compress 2% to 7% faster with byte-identical
   output, and x86 builds keep branches within 32-byte boundaries (Intel JCC
