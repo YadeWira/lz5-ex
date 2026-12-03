@@ -1,7 +1,6 @@
 # lz5 command line
 
-Reference for `programs/lz5`. The same options, names and exit codes apply to the 32-bit
-build and to `lz5_32`.
+Reference for `programs/lz5`. The same options and exit codes apply to the 32-bit build.
 
 ## Usage
 
@@ -9,10 +8,12 @@ build and to `lz5_32`.
 lz5 [options] [input [output]]
 ```
 
-`input` and `output` are positional. With one name, the output is derived: `file` becomes
-`file.lz5` when compressing and `file.lz5` becomes `file` when decompressing. With two,
-the second is the exact output path. `-` (or `stdin`/`stdout`) selects standard input or
-output; with neither name lz5 reads standard input and writes standard output.
+`input` and `output` are positional. With one name, an output file is derived only when
+standard output is a terminal: `file` becomes `file.lz5` when compressing and `file.lz5`
+becomes `file` when decompressing. When stdout is redirected or piped, the compressed or
+decompressed data goes to stdout instead. With two names, the second is the exact output
+path. `-` (or `stdin`/`stdout`) selects standard input or output; with neither name lz5
+reads standard input and writes standard output.
 
 ## Options
 
@@ -52,8 +53,9 @@ that is not an LZ5 frame is rejected.
   file with the final name. On a signal the temporary is removed before the process exits.
 - **Pipes are not durable.** With `-c`/stdout there is no temporary and no rename.
   A broken pipe ends with signal 13 (status 141).
-- Without `-f`, an existing output is kept: in a terminal lz5 asks, otherwise the file is
-  refused. `-f` replaces it after the new output has been written successfully.
+- Without `-f`, an existing output is kept: lz5 asks only when stdin is a terminal;
+  otherwise it refuses with exit 11. `-f` replaces it after the new output has been
+  written successfully.
 - `-t` and the special output name `null` (`nul` on Windows) write nothing and need no
   `-f`.
 

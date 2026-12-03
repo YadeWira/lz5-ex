@@ -105,9 +105,10 @@ check "-t writes no file"                 sh -c '! ls t 2>/dev/null'
 cp text safe.src
 refuse "-f refuses to overwrite its input"       "$LZ5" -q -f safe.src safe.src
 check "... and the input is intact"              same safe.src text
-ln -s safe.src safe.link
-refuse "-f refuses a symlink to the input"       "$LZ5" -q -f safe.src safe.link
-check "... and the symlink is untouched"         same safe.link text
+if ln -s safe.src safe.link 2>/dev/null && [ -L safe.link ]; then
+    refuse "-f refuses a symlink to the input"   "$LZ5" -q -f safe.src safe.link
+    check "... and the symlink is untouched"     same safe.link text
+fi
 ln safe.src safe.hard
 refuse "-f refuses a hard link to the input"     "$LZ5" -q -f safe.src safe.hard
 check "... and the hard link is untouched"       same safe.hard text
@@ -137,10 +138,10 @@ check "'null' needs no -f and asks nothing" sh -c '"$0" text null < /dev/null 2>
 echo old > o.lz5
 refuse "an existing file is kept with -q"   "$LZ5" -q text o.lz5
 check "... and not changed"                 sh -c 'test "$(cat o.lz5)" = old'
-echo n | "$LZ5" text o.lz5 2>/dev/null
-check "answering n keeps the file"          sh -c 'test "$(cat o.lz5)" = old'
-echo y | "$LZ5" text o.lz5 2>/dev/null
-check "answering y overwrites it"           same o.lz5 c0.lz5
+refuse "an existing file is refused without a terminal" sh -c '"$0" text o.lz5 </dev/null' "$LZ5"
+check "... and not changed"                 sh -c 'test "$(cat o.lz5)" = old'
+refuse "... even when y is piped"           sh -c 'printf "y\n" | "$0" text o.lz5' "$LZ5"
+check "... and still not changed"           sh -c 'test "$(cat o.lz5)" = old'
 echo old > o.lz5
 "$LZ5" -q -f text o.lz5 < /dev/null
 check "-f overwrites without asking"        same o.lz5 c0.lz5
@@ -281,6 +282,11 @@ if script -qec true /dev/null >/dev/null 2>&1; then
     check "lz5 refuses to write binary to the console without -c" grep -q "refusing to write to console" tty.log
     tty "'$LZ5' < /dev/tty; echo rc=\$?"
     check "lz5 refuses to read from the console"   grep -q "refusing to read from a console" tty.log
+    echo old > q.lz5
+    printf 'n\n' | script -qec "'$LZ5' text q.lz5" /dev/null >/dev/null 2>&1
+    check "answering n on a terminal keeps the file" sh -c 'test "$(cat q.lz5)" = old'
+    printf 'y\n' | script -qec "'$LZ5' text q.lz5" /dev/null >/dev/null 2>&1
+    check "answering y on a terminal overwrites it" same q.lz5 c0.lz5
 fi
 
 check "no temporary output is left behind" sh -c '! ls ./*.tmp.* 2>/dev/null'

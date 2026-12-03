@@ -258,8 +258,7 @@ static U64 BMK_GetFileSize(char* infilename)
 #include <tmmintrin.h>
 
 /* Idea proposed by Terje Mathisen */
-static BYTE stepSize16[17] = {16,16,16,15,16,15,12,14,16,9,10,11,12,13,14,15,16};
-static __m128i replicateTable[17] = {
+static const BYTE replicateTable[17][16] = {
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
     {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1},
@@ -278,7 +277,7 @@ static __m128i replicateTable[17] = {
     {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0},
     {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}};
 static BYTE stepSize32[17] = {32,32,32,30,32,30,30,28,32,27,30,22,24,26,28,30,16};
-static __m128i replicateTable2[17] = {
+static const BYTE replicateTable2[17][16] = {
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
     {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1},
@@ -327,8 +326,8 @@ U32 lz5_decode_sse(BYTE* dest, BYTE* src, U32 srcLength)
         { // Bulk store only!
             __m128i a2;
             a = _mm_loadu_si128((const __m128i *)msrc);
-            a2 = _mm_shuffle_epi8(a, replicateTable2[mat_offset]);
-            a = _mm_shuffle_epi8(a, replicateTable[mat_offset]);
+            a2 = _mm_shuffle_epi8(a, _mm_loadu_si128((const __m128i*)(const void*)replicateTable2[mat_offset]));
+            a = _mm_shuffle_epi8(a, _mm_loadu_si128((const __m128i*)(const void*)replicateTable[mat_offset]));
             step = stepSize32[mat_offset];
             do {
                 _mm_storeu_si128((__m128i *)dstore, a);

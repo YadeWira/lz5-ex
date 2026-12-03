@@ -26,8 +26,8 @@ The `a`/`x` aliases of the common c-ex command line arrive with the next version
 - **Drop-in compatible.** Same functions, signatures, headers and shared-library name; the
   block and frame formats are untouched.
 - **Faster at every level** than LZ5 1.5.0 on Silesia: compression from 3% (`-11`) to 21%
-  (`-5`) faster, decompression from 17% (`-2`) to 90% (`-15`) faster. Levels 0-3 were the
-  last to be retuned, in 1.5.5.
+  (`-5`) faster, decompression from 17% (`-2`) to 90% (`-15`) faster. Levels 0-3 got
+  faster in 1.5.5 without changing a byte of output.
 - **Same or smaller output at every level**, up to 2.5% smaller (`-4`/`-6`), at unchanged
   decode speed.
 - **Safer.** Buffer overruns and over-reads inherited from 1.5.0, and the memory-safety bugs
@@ -37,7 +37,7 @@ The `a`/`x` aliases of the common c-ex command line arrive with the next version
   truncated `.lz5`. Writing over the input is refused even with `-f`, also through a
   symlink or hard link.
 - **Ready-made binaries** for Linux, macOS and Windows on the [releases] page, built and
-  tested by CI before they are attached.
+  tested by the release workflow before they are attached.
 
 ## Compatibility
 
@@ -72,9 +72,10 @@ tar xzf lz5-ex-1.5.5-linux-x86_64.tar.gz
 lz5-ex-1.5.5-linux-x86_64/lz5 -V
 ```
 
-On macOS, `shasum -a 256 -c SHA256SUMS` checks the hash, and the downloaded binary is
-quarantined; after checking it: `xattr -d com.apple.quarantine lz5`. On Windows, unzip and
-run `lz5.exe`.
+On macOS, `shasum -a 256 -c --ignore-missing SHA256SUMS` checks the hash, and the
+downloaded binary is quarantined; after checking it:
+`xattr -d com.apple.quarantine lz5-ex-1.5.5-macos-arm64/lz5`. On Windows, unzip and run
+`lz5.exe`.
 See [Installing][wInstall].
 
 ## Using lz5
@@ -93,11 +94,16 @@ See [Installing][wInstall].
 | `--[no-]sparse` | sparse output on files (default on) |
 | `lz5 -f` | overwrite an existing output; never the input itself |
 | `lz5 -V`, `-h`/`-H` | version, short/long help |
+| Next version | `a`, `x`, `t`, `list`, `info`, `bench`, `selftest` as aliases/additions; `--version` already works |
 
-`lz5 -d -f` copies data that is not an LZ5 frame through unchanged (`-t` never does).
-Exit status: 0 success; 1 a file could not be processed or a usage error; the specific
-numeric codes of the existing modes are documented in [doc/CLI.md](doc/CLI.md); 128 + the
-signal when killed, including 141 on a broken pipe. See [Using lz5][wUsing].
+With one name and standard output a terminal, the output is `FILE.lz5`; when stdout is
+redirected or piped, lz5 writes the frame to stdout (`lz5 f | ...`). Use two names or `-m`
+in scripts. Without `-f` an existing output is kept: lz5 asks only when stdin is a
+terminal, and otherwise refuses (exit 11). `lz5 -d -f` copies data that is not an LZ5
+frame through unchanged (`-t` never does). Exit status: 0 success; 1 a file could not be
+processed or a usage error; the specific numeric codes of the existing modes are
+documented in [doc/CLI.md](doc/CLI.md); 128 + the signal when killed, including 141 on a
+broken pipe. See [Using lz5][wUsing].
 
 ## Benchmarks
 
@@ -165,7 +171,7 @@ include: [FAQ][wFAQ]. Details in [Safety and robustness][wSafe].
 A C99 compiler and `make`; no external dependencies.
 
 ```sh
-make                                   # lib/liblz5.{a,so} and programs/lz5
+make all                               # lib/liblz5.{a,so} and programs/lz5
 make -C tests test                     # regression, streaming, decoder fuzzer, bounds
 bash tests/test_cli.sh programs/lz5    # every command-line option
 make -C programs lz5_32                # 32-bit build, when the toolchain has -m32

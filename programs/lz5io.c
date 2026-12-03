@@ -351,6 +351,16 @@ static int LZ5IO_sameFile(const char* fileName1, const char* fileName2)
 
 
 /* Return 1 if stdin is redirected from the same file as fileName. */
+static int LZ5IO_stdinIsTTY(void)
+{
+#if defined(_WIN32)
+    return _isatty(_fileno(stdin));
+#else
+    return isatty(fileno(stdin));
+#endif
+}
+
+
 static int LZ5IO_stdinSameFile(const char* fileName)
 {
 #if defined(_WIN32)
@@ -581,13 +591,15 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
         {
             if (!g_overwrite)
             {
-                int ch = 'Y';
+                int ch;
                 DISPLAYLEVEL(2, "Warning : %s already exists\n", output_filename);
-                if ((g_displayLevel <= 1) || (*pfinput == stdin))
+                if ((g_displayLevel <= 1) || (*pfinput == stdin) || !LZ5IO_stdinIsTTY())
                     EXM_THROW(11, "Operation aborted : %s already exists", output_filename);   /* No interaction possible */
                 DISPLAYLEVEL(2, "Overwrite ? (Y/n) : ");
-                while((ch = getchar()) != '\n' && ch != EOF)   /* flush integrated */
-                if ((ch!='Y') && (ch!='y')) EXM_THROW(12, "No. Operation aborted : %s already exists", output_filename);
+                ch = getchar();
+                if ((ch != 'Y') && (ch != 'y'))
+                    EXM_THROW(12, "No. Operation aborted : %s already exists", output_filename);
+                while (ch != '\n' && ch != EOF) ch = getchar();   /* flush the rest of the line */
             }
         }
         if (LZ5IO_fileExists(output_filename)
