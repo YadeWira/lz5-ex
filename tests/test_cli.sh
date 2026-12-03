@@ -267,6 +267,48 @@ check "-b takes several files"     sh -c '"$0" -b -i1 text rand 2>&1 | grep -q "
 check "-b -9 benchmarks level 9"   sh -c '"$0" -b9 -i1 text >/dev/null 2>&1' "$LZ5"
 check "-p (pause) waits for a key"  sh -c 'echo | "$0" -p -b -i1 text >/dev/null 2>&1' "$LZ5"
 
+# --- c-ex common commands: a x t list info bench selftest ---
+"$LZ5" -q -f a text cmd.lz5
+check "a compresses"                          same cmd.lz5 c0.lz5
+"$LZ5" -q -f x cmd.lz5 cmd.out
+check "x decompresses"                        same cmd.out text
+check "t verifies"                            "$LZ5" -q t cmd.lz5
+check "a --help"                              sh -c '"$0" a --help 2>&1 | grep -q "Usage"' "$LZ5"
+refuse "a with three names is a usage error"  "$LZ5" a text cmd.lz5 extra
+check "list prints a frame"                   sh -c '"$0" -q list cmd.lz5 | grep -q "frame 1"' "$LZ5"
+check "list --json"                           sh -c '"$0" -q --json list cmd.lz5 | grep -q "\"frame\":1"' "$LZ5"
+check "info describes the frame"              sh -c '"$0" -q info cmd.lz5 | grep -q "LZ5 frame"' "$LZ5"
+check "info on a foreign file exits 0"        "$LZ5" -q info text
+check "info --json on a foreign file"         sh -c '"$0" -q --json info text | grep -q "\"lz5\":false"' "$LZ5"
+check "selftest"                              "$LZ5" -q selftest
+refuse "selftest takes no files"              "$LZ5" -q selftest text
+check "a file named a is reachable as ./a"    sh -c 'cp text a && "$0" -q -f ./a a.cmd.lz5 && test -f a.cmd.lz5' "$LZ5"
+refuse "--verify with stdin input is refused" sh -c '"$0" -q --verify a - < text > /dev/null' "$LZ5"
+"$LZ5" -q --verify a text vf.lz5
+check "--verify file round trip"              sh -c '"$0" -q -d -c vf.lz5 | cmp -s - text' "$LZ5"
+"$LZ5" -q --verify a text > vout.lz5
+check "--verify to stdout"                    sh -c '"$0" -q -d -c vout.lz5 | cmp -s - text' "$LZ5"
+refuse "--verify-max too small"               sh -c '"$0" -q --verify-max=1 --verify a text > /dev/null 2>/dev/null' "$LZ5"
+"$LZ5" -q a -o exact2.lz5 text
+check "-o sets the output"                    test -f exact2.lz5
+mkdir -p od && "$LZ5" -q a text --output-dir od
+check "--output-dir places the output"        test -f od/text.lz5
+"$LZ5" -q -n a text dry.lz5
+check "-n writes nothing"                     sh -c '! test -e dry.lz5'
+refuse "--max-output stops decoding"          "$LZ5" -q --max-output=10 x cmd.lz5 mo.out
+check "... and writes no output"              sh -c '! test -e mo.out'
+refuse "--max-memory refuses a bigger block"  "$LZ5" -q --max-memory=16K x cmd.lz5 mm.out
+check "--no-sync round trip"                  sh -c '"$0" -q --no-sync -f a text ns.lz5 && "$0" -q -d -c ns.lz5 | cmp -s - text' "$LZ5"
+check "--clean-temps runs"                    "$LZ5" -q --clean-temps
+check "--help exits 0"                        sh -c '"$0" --help >/dev/null 2>&1' "$LZ5"
+refuse "a directory input is refused"         sh -c '"$0" -q . >/dev/null 2>&1' "$LZ5"
+check "empty stdin is a valid empty frame"    sh -c '"$0" </dev/null | "$0" -d | wc -c | grep -qx 0' "$LZ5"
+refuse "a -m with -o is a usage error"        "$LZ5" a -m -o nope text rand
+head -c 6 cmd.lz5 > broken.lz5
+rm -f cmd
+refuse "several files continue after a failure" "$LZ5" -m -f x broken.lz5 cmd.lz5
+check "... and the good file was decoded"       same cmd text
+
 # --- terminal checks: console guard and automatic names (needs util-linux script) ---
 if script -qec true /dev/null >/dev/null 2>&1; then
     tty() { script -qec "$*" /dev/null > tty.log 2>&1; }
@@ -276,7 +318,7 @@ if script -qec true /dev/null >/dev/null 2>&1; then
     (cd tt && script -qec "'$LZ5' auto.lz5" /dev/null >/dev/null 2>&1)
     check "on a console, .lz5 is removed on decompression" same tt/auto text
     rm -f x; cp text x
-    tty "'$LZ5' -d x"
+    tty "'$LZ5' -d ./x"   # ./x: a file, not the x command
     check "a name without .lz5 cannot be decompressed to a console" grep -q "Cannot determine an output filename" tty.log
     tty "'$LZ5' -c text > /dev/null; '$LZ5' text - ; echo rc=\$?"
     check "lz5 refuses to write binary to the console without -c" grep -q "refusing to write to console" tty.log

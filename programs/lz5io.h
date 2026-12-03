@@ -55,6 +55,11 @@ int LZ5IO_decompressFilename(const char* input_filename, const char* output_file
 int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix, int compressionlevel);
 int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix);
 
+/* Frame inspection and self test (c-ex common CLI) */
+int LZ5IO_listFileName(const char* fileName, int json);
+int LZ5IO_infoFileName(const char* fileName, int json);
+int LZ5IO_selftest(void);
+
 /* ************************************************** */
 /* ****************** Parameters ******************** */
 /* ************************************************** */
@@ -85,3 +90,16 @@ int LZ5IO_setSparseFile(int enable);
 
 /* Default setting : 0 (disabled) */
 int LZ5IO_setContentSize(int enable);
+
+/* c-ex common CLI options */
+int LZ5IO_setOutputDir(const char* dir);
+int LZ5IO_setDryRun(int enable);
+int LZ5IO_setNoSync(int enable);
+int LZ5IO_setMaxOutput(unsigned long long bytes);
+int LZ5IO_setMaxMemory(unsigned long long bytes);
+int LZ5IO_setVerify(int enable);
+int LZ5IO_setVerifyStdout(int enable);
+int LZ5IO_setVerifyMax(unsigned long long bytes);
+int LZ5IO_setColorMode(int mode);      /* 0 auto, 1 always, 2 never */
+int LZ5IO_setProgressMode(int mode);   /* 0 auto, 1 always, 2 never */
+int LZ5IO_cleanTemps(const char* dir); /* NULL: current directory */

@@ -47,17 +47,14 @@
 *  OS-specific Includes
 ******************************/
 #if defined(MSDOS) || defined(OS2) || defined(WIN32) || defined(_WIN32)
-#  if defined(_POSIX_C_SOURCE) || defined(_POSIX_SOURCE) || defined(_MSC_VER)
-#    include <fcntl.h>   /* _O_BINARY */
-#    include <io.h>      /* _setmode, _fileno, _get_osfhandle */
-#    include <windows.h> /* DeviceIoControl, HANDLE, FSCTL_SET_SPARSE */
-#    define SET_BINARY_MODE(file) { int unused=_setmode(_fileno(file), _O_BINARY); (void)unused; }
-#    define SET_SPARSE_FILE_MODE(file) { DWORD dw; DeviceIoControl((HANDLE) _get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE, 0, 0, 0, 0, &dw, 0); }
-#  else
-#    define _POSIX_SOURCE 1          /* enable %llu with MinGW on Windows */ 
-#    define SET_BINARY_MODE(file)
-#    define SET_SPARSE_FILE_MODE(file)
+#  if !defined(_MSC_VER)
+#    define _POSIX_SOURCE 1          /* enable %llu with MinGW on Windows */
 #  endif
+#  include <fcntl.h>   /* _O_BINARY */
+#  include <io.h>      /* _setmode, _fileno, _get_osfhandle */
+#  include <windows.h> /* DeviceIoControl, HANDLE, FSCTL_SET_SPARSE */
+#  define SET_BINARY_MODE(file) { int unused=_setmode(_fileno(file), _O_BINARY); (void)unused; }
+#  define SET_SPARSE_FILE_MODE(file) { DWORD dw; DeviceIoControl((HANDLE) _get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE, 0, 0, 0, 0, &dw, 0); }
 #else
 #  define SET_BINARY_MODE(file)
 #  define SET_SPARSE_FILE_MODE(file)
@@ -71,6 +68,8 @@
 #include <stdlib.h>    /* malloc, free */
 #include <string.h>    /* strcmp, strlen */
 #include <signal.h>    /* signal, raise */
+#include <setjmp.h>    /* setjmp, longjmp */
+#include <ctype.h>     /* isalnum */
 #include <time.h>      /* clock */
 #include <sys/types.h> /* stat64 */
 #include <sys/stat.h>  /* stat64 */
@@ -85,6 +84,7 @@
 #else
 #  include <unistd.h>    /* fsync, close */
 #  include <fcntl.h>     /* open */
+#  include <dirent.h>    /* --clean-temps */
 #endif
 
 
@@ -127,7 +127,7 @@
 #define DISPLAYLEVEL(l, ...) if (g_displayLevel>=l) { DISPLAY(__VA_ARGS__); }
 static int g_displayLevel = 0;   /* 0 : no display  ; 1: errors  ; 2 : + result + interaction + warnings ; 3 : + progression; 4 : + information */
 
-#define DISPLAYUPDATE(l, ...) if (g_displayLevel>=l) { \
+#define DISPLAYUPDATE(l, ...) if (g_displayLevel>=l && LZ5IO_progressEnabled()) { \
             if ((LZ5IO_GetMilliSpan(g_time) > refreshRate) || (g_displayLevel>=4)) \
             { g_time = clock(); DISPLAY(__VA_ARGS__); \
             if (g_displayLevel>=4) fflush(stdout); } }
@@ -150,11 +150,31 @@ static int g_testOnly = 0;   /* output is nulmark: -t, or 'null' */
 static const int minBlockSizeID = 1;
 static const int maxBlockSizeID = 7;
 
+/* c-ex common CLI settings */
+static const char* g_outputDir = NULL;
+static int g_dryRun = 0;
+static int g_noSync = 0;
+static int g_verifyEnabled = 1;
+static int g_verifyStdout = 0;
+static unsigned long long g_verifyMax = 64 MB;
+static FILE* g_verifyStdoutFile = NULL;
+static const char* g_verifySource = NULL;
+static unsigned long long g_maxOutput = 0;
+static unsigned long long g_maxMemory = 0;
+static int g_colorMode = 0;     /* 0 auto, 1 always, 2 never */
+static int g_progressMode = 0;  /* 0 auto, 1 always, 2 never */
+static int g_verifyNotified = 0;
+
+static unsigned LZ5IO_readLE32 (const void* s);            /* defined below */
+static int LZ5IO_verifyAgainstSource(FILE* fcmp, const char* srcName);   /* defined below */
+
 /* Name of the pending temporary output, if any. File outputs are written to
  * a temporary in the same directory and renamed into place only on success,
  * so an interrupted or failed run never leaves a truncated final file. */
 static char* g_tempFileName = NULL;
 static FILE* g_tempOutputFile = NULL;   /* open handle of the temporary, if any */
+static jmp_buf g_fileErrorJmp;          /* per-file recovery in multiple mode */
+static int g_catchFileErrors = 0;
 
 static void LZ5IO_discardTempFile(void)
 {
@@ -203,6 +223,141 @@ static void LZ5IO_installSignalHandlers(void)
 
 
 /**************************************
+*  Presentation and common options
+***************************************/
+static int LZ5IO_streamIsTTY(FILE* f)
+{
+#if defined(_WIN32)
+    return _isatty(_fileno(f));
+#else
+    return isatty(fileno(f));
+#endif
+}
+
+static int LZ5IO_colorEnabled(void)
+{
+    if (g_colorMode == 2) return 0;
+    if (g_colorMode == 0) {
+        const char* noColor = getenv("NO_COLOR");
+        const char* term = getenv("TERM");
+        if (noColor != NULL && noColor[0] != 0) return 0;
+        if (term != NULL && !strcmp(term, "dumb")) return 0;
+        if (!LZ5IO_streamIsTTY(stderr)) return 0;
+    }
+#if defined(_WIN32)
+    {
+        HANDLE const h = (HANDLE)_get_osfhandle(_fileno(stderr));
+        DWORD mode;
+        if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return 0;
+        if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+            && !SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return 0;
+    }
+#endif
+    return 1;
+}
+
+static int LZ5IO_progressEnabled(void)
+{
+    const char* term;
+    if (g_progressMode == 2) return 0;
+    if (g_displayLevel <= 1) return 0;
+    if (g_progressMode == 1) return 1;
+    term = getenv("TERM");
+    if (term != NULL && !strcmp(term, "dumb")) return 0;
+    return LZ5IO_streamIsTTY(stderr);
+}
+
+static const char* LZ5IO_colorError(void)  { return (g_displayLevel >= 1 && LZ5IO_colorEnabled()) ? "\033[31m" : ""; }
+static const char* LZ5IO_colorResult(void) { return (g_displayLevel >= 2 && LZ5IO_colorEnabled()) ? "\033[32m" : ""; }
+static const char* LZ5IO_colorReset(void)  { return (g_displayLevel >= 1 && LZ5IO_colorEnabled()) ? "\033[0m" : ""; }
+
+int LZ5IO_setOutputDir(const char* dir) { g_outputDir = dir; return dir != NULL; }
+int LZ5IO_setDryRun(int enable) { g_dryRun = (enable != 0); return g_dryRun; }
+int LZ5IO_setNoSync(int enable) { g_noSync = (enable != 0); return g_noSync; }
+int LZ5IO_setMaxOutput(unsigned long long bytes) { g_maxOutput = bytes; return 0; }
+int LZ5IO_setMaxMemory(unsigned long long bytes) { g_maxMemory = bytes; return 0; }
+int LZ5IO_setVerify(int enable) { g_verifyEnabled = (enable != 0); return g_verifyEnabled; }
+int LZ5IO_setVerifyStdout(int enable) { g_verifyStdout = (enable != 0); return g_verifyStdout; }
+int LZ5IO_setVerifyMax(unsigned long long bytes) { g_verifyMax = bytes; return 0; }
+int LZ5IO_setColorMode(int mode) { g_colorMode = mode; return mode; }
+int LZ5IO_setProgressMode(int mode) { g_progressMode = mode; return mode; }
+
+static const char* LZ5IO_basename(const char* path)
+{
+    const char* base = path;
+    const char* p;
+    for (p = path; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    return base;
+}
+
+static char* LZ5IO_joinDirPath(const char* dir, const char* path)
+{
+    const char* const base = LZ5IO_basename(path);
+    size_t const len = strlen(dir) + 1 + strlen(base) + 1;
+    char* result = (char*)malloc(len);
+    if (result == NULL) return NULL;
+    sprintf(result, "%s/%s", dir, base);
+    return result;
+}
+
+static int LZ5IO_isTempName(const char* name)
+{
+    const char* p = strstr(name, ".tmp.");
+    size_t i;
+    if (p == NULL) return 0;
+    p += 5;
+    if (strlen(p) != 6) return 0;
+    for (i = 0; i < 6; i++)
+        if (!isalnum((unsigned char)p[i])) return 0;
+    return 1;
+}
+
+/* Remove stale temporaries of this project (regular files, older than 1 h). */
+int LZ5IO_cleanTemps(const char* dir)
+{
+    const char* directory = (dir != NULL) ? dir : ".";
+    int removed = 0;
+#if defined(_WIN32)
+    char pattern[4096];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf(pattern, sizeof(pattern), "%s\\*.tmp.*", directory);
+    h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            char path[4096];
+            struct _stat64 st;
+            if (!LZ5IO_isTempName(fd.cFileName)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            snprintf(path, sizeof(path), "%s\\%s", directory, fd.cFileName);
+            if (_stat64(path, &st) == 0
+                && ((st.st_mode & _S_IFMT) == _S_IFREG)
+                && (time(NULL) - st.st_mtime >= 3600)
+                && DeleteFileA(path)) removed++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR* d = opendir(directory);
+    struct dirent* entry;
+    if (d == NULL) return 0;
+    while ((entry = readdir(d)) != NULL) {
+        char path[4096];
+        struct stat st;
+        if (!LZ5IO_isTempName(entry->d_name)) continue;
+        snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (time(NULL) - st.st_mtime < 3600) continue;
+        if (remove(path) == 0) removed++;
+    }
+    closedir(d);
+#endif
+    return removed;
+}
+
+
+/**************************************
 *  Exceptions
 ***************************************/
 #define DEBUG 0
@@ -210,10 +365,16 @@ static void LZ5IO_installSignalHandlers(void)
 #define EXM_THROW(error, ...)                                             \
 {                                                                         \
     DEBUGOUTPUT("Error defined at %s, line %i : \n", __FILE__, __LINE__); \
+    DISPLAY("%s", LZ5IO_colorError());                                    \
     DISPLAYLEVEL(1, "Error %i : ", error);                                \
     DISPLAYLEVEL(1, __VA_ARGS__);                                         \
     DISPLAYLEVEL(1, "\n");                                                \
+    DISPLAY("%s", LZ5IO_colorReset());                                    \
     LZ5IO_discardTempFile();                                              \
+    if (g_catchFileErrors) {                                              \
+        g_catchFileErrors = 0;                                            \
+        longjmp(g_fileErrorJmp, (error) ? (error) : 1);                   \
+    }                                                                     \
     exit(error);                                                          \
 }
 
@@ -316,6 +477,363 @@ static unsigned long long LZ5IO_GetFileSize(const char* infilename)
 
 static int LZ5IO_GetBlockSize_FromBlockId (int id) { /*printf("LZ5IO_GetBlockSize_FromBlockId %d=%d\n", id, (1 << (14 + (2 * id)))); */ return (1 << (14 + (2 * id))); }
 static int LZ5IO_isSkippableMagicNumber(unsigned int magic) { return (magic & LZ5IO_SKIPPABLEMASK) == LZ5IO_SKIPPABLE0; }
+
+
+/* ************************************************** */
+/* Frame inspection, list and info                     */
+/* ************************************************** */
+
+static unsigned LZ5IO_readLE32 (const void* s);   /* defined below */
+
+typedef struct {
+    int isSkippable;
+    unsigned version;
+    unsigned blockIndep;
+    unsigned blockChecksum;
+    unsigned contentChecksum;
+    unsigned blockSizeID;
+    int hasContentSize;
+    unsigned long long contentSize;
+} LZ5IO_frameInfo_t;
+
+static unsigned long long LZ5IO_readLE64v(const void* p)
+{
+    const unsigned char* b = (const unsigned char*)p;
+    return (unsigned long long)b[0]
+         | ((unsigned long long)b[1] << 8)
+         | ((unsigned long long)b[2] << 16)
+         | ((unsigned long long)b[3] << 24)
+         | ((unsigned long long)b[4] << 32)
+         | ((unsigned long long)b[5] << 40)
+         | ((unsigned long long)b[6] << 48)
+         | ((unsigned long long)b[7] << 56);
+}
+
+static unsigned long long LZ5IO_getBlockSizeBytes(unsigned blockSizeID)
+{
+    return (unsigned long long)1 << (14 + 2 * blockSizeID);
+}
+
+static void LZ5IO_printJsonString(const char* s)
+{
+    putchar('"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') printf("\\%c", c);
+        else if (c == '\n') printf("\\n");
+        else if (c == '\r') printf("\\r");
+        else if (c == '\t') printf("\\t");
+        else if (c < 0x20) printf("\\u%04x", (unsigned)c);
+        else putchar(c);
+    }
+    putchar('"');
+}
+
+static int LZ5IO_skipBytes(FILE* f, unsigned long long n, unsigned long long* consumed)
+{
+    unsigned char buffer[64 KB];
+    while (n) {
+        size_t const chunk = (n > sizeof(buffer)) ? sizeof(buffer) : (size_t)n;
+        if (fread(buffer, 1, chunk, f) != chunk) return -1;
+        *consumed += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+/* 1: header read; 0: clean EOF; 2: not an LZ5 stream; -1: read/format error */
+static int LZ5IO_readFrameHeader(FILE* f, LZ5IO_frameInfo_t* fi, unsigned long long* consumed)
+{
+    unsigned char buffer[16];
+    unsigned magic;
+    unsigned flg, bd;
+    size_t r;
+
+    memset(fi, 0, sizeof(*fi));
+    r = fread(buffer, 1, MAGICNUMBER_SIZE, f);
+    if (r == 0) return 0;
+    if (r != MAGICNUMBER_SIZE) return -1;
+    *consumed += MAGICNUMBER_SIZE;
+    magic = LZ5IO_readLE32(buffer);
+    if (LZ5IO_isSkippableMagicNumber(magic)) {
+        fi->isSkippable = 1;
+        if (fread(buffer, 1, 4, f) != 4) return -1;
+        *consumed += 4;
+        fi->contentSize = LZ5IO_readLE32(buffer);
+        return 1;
+    }
+    if (magic != LZ5IO_MAGICNUMBER) return 2;
+
+    if (fread(buffer, 1, 2, f) != 2) return -1;
+    *consumed += 2;
+    flg = buffer[0];
+    bd = buffer[1];
+    if ((flg & 0x03) || (bd & 0x8F)) return -1;   /* reserved bits set */
+    fi->version = (flg >> 6) & 3;
+    fi->blockIndep = (flg >> 5) & 1;
+    fi->blockChecksum = (flg >> 4) & 1;
+    fi->contentChecksum = (flg >> 2) & 1;
+    fi->blockSizeID = (bd >> 4) & 7;
+    if (fi->blockSizeID < 1 || fi->blockSizeID > 7) return -1;
+    if (flg & 0x08) {   /* content size present */
+        if (fread(buffer, 1, 8, f) != 8) return -1;
+        *consumed += 8;
+        fi->hasContentSize = 1;
+        fi->contentSize = LZ5IO_readLE64v(buffer);
+    }
+    if (fread(buffer, 1, 1, f) != 1) return -1;   /* header checksum */
+    *consumed += 1;
+    return 1;
+}
+
+static int LZ5IO_scanFrameBlocks(FILE* f, const LZ5IO_frameInfo_t* fi, unsigned long long* consumed)
+{
+    for (;;) {
+        unsigned char header[4];
+        unsigned blockSize;
+        if (fread(header, 1, 4, f) != 4) return -1;
+        *consumed += 4;
+        blockSize = LZ5IO_readLE32(header) & 0x7FFFFFFFU;   /* bit 31: last-block flag */
+        if (blockSize == 0) break;   /* end mark */
+        if (LZ5IO_skipBytes(f, blockSize, consumed)) return -1;
+        if (fi->blockChecksum && LZ5IO_skipBytes(f, 4, consumed)) return -1;
+    }
+    if (fi->contentChecksum && LZ5IO_skipBytes(f, 4, consumed)) return -1;
+    return 0;
+}
+
+static void LZ5IO_checkDecodeLimits(const char* fileName)
+{
+    FILE* f;
+    LZ5IO_frameInfo_t fi;
+    unsigned long long consumed = 0;
+    int r;
+
+    if (g_maxMemory == 0 && g_maxOutput == 0) return;
+    f = fopen(fileName, "rb");
+    if (f == NULL) return;   /* the decoder reports the open failure */
+    r = LZ5IO_readFrameHeader(f, &fi, &consumed);
+    fclose(f);
+    if (r != 1 || fi.isSkippable) return;
+    if (g_maxMemory != 0 && LZ5IO_getBlockSizeBytes(fi.blockSizeID) > g_maxMemory)
+        EXM_THROW(1, "Frame block size exceeds --max-memory");
+    if (g_maxOutput != 0 && fi.hasContentSize && fi.contentSize > g_maxOutput)
+        EXM_THROW(1, "Frame content size exceeds --max-output");
+}
+
+int LZ5IO_listFileName(const char* fileName, int json)
+{
+    FILE* f = fopen(fileName, "rb");
+    unsigned long long consumed = 0;
+    int frame = 0;
+    int status = 0;
+
+    if (f == NULL) {
+        DISPLAYLEVEL(1, "Cannot open %s\n", fileName);
+        return 1;
+    }
+    for (;;) {
+        LZ5IO_frameInfo_t fi;
+        unsigned long long const start = consumed;
+        int const r = LZ5IO_readFrameHeader(f, &fi, &consumed);
+        if (r == 0) break;
+        if (r == 2) {
+            DISPLAYLEVEL(1, "%s: not an LZ5 stream\n", fileName);
+            status = 1;
+            break;
+        }
+        if (r < 0) {
+            DISPLAYLEVEL(1, "%s: truncated or invalid LZ5 frame\n", fileName);
+            status = 1;
+            break;
+        }
+        frame++;
+        if (fi.isSkippable) {
+            if (LZ5IO_skipBytes(f, fi.contentSize, &consumed)) {
+                DISPLAYLEVEL(1, "%s: truncated skippable frame\n", fileName);
+                status = 1;
+                break;
+            }
+            if (json) {
+                printf("{\"file\":"); LZ5IO_printJsonString(fileName);
+                printf(",\"frame\":%d,\"skippable_bytes\":%llu}\n", frame, fi.contentSize);
+            } else {
+                printf("%s: frame %d: skippable, %llu bytes\n", fileName, frame, fi.contentSize);
+            }
+            continue;
+        }
+        if (LZ5IO_scanFrameBlocks(f, &fi, &consumed)) {
+            DISPLAYLEVEL(1, "%s: truncated block in frame %d\n", fileName, frame);
+            status = 1;
+            break;
+        }
+        {
+            unsigned long long const frameSize = consumed - start;
+            if (json) {
+                printf("{\"file\":"); LZ5IO_printJsonString(fileName);
+                printf(",\"frame\":%d,\"original_size\":", frame);
+                if (fi.hasContentSize) printf("%llu", fi.contentSize);
+                else printf("null");
+                printf(",\"compressed_size\":%llu,\"block_size_id\":%u,\"block_size\":%llu,\"checksum\":%s}\n",
+                       frameSize, fi.blockSizeID, LZ5IO_getBlockSizeBytes(fi.blockSizeID),
+                       fi.contentChecksum ? "\"xxh32\"" : "null");
+            } else {
+                printf("%s: frame %d: ", fileName, frame);
+                if (fi.hasContentSize) printf("%llu -> %llu bytes, ", fi.contentSize, frameSize);
+                else printf("unknown size -> %llu bytes, ", frameSize);
+                printf("block %u (%llu KB), CRC %s\n", fi.blockSizeID,
+                       LZ5IO_getBlockSizeBytes(fi.blockSizeID) >> 10,
+                       fi.contentChecksum ? "xxh32" : "none");
+            }
+        }
+    }
+    fclose(f);
+    return status;
+}
+
+int LZ5IO_infoFileName(const char* fileName, int json)
+{
+    FILE* f = fopen(fileName, "rb");
+    LZ5IO_frameInfo_t fi;
+    unsigned long long consumed = 0;
+    int r;
+
+    if (f == NULL) {
+        DISPLAYLEVEL(1, "Cannot open %s\n", fileName);
+        return 1;
+    }
+    r = LZ5IO_readFrameHeader(f, &fi, &consumed);
+    fclose(f);
+    if (r == 0 || r == 2) {
+        if (json) {
+            printf("{\"file\":"); LZ5IO_printJsonString(fileName);
+            printf(",\"lz5\":false}\n");
+        } else {
+            printf("%s: not an LZ5 stream\n", fileName);
+        }
+        return 0;
+    }
+    if (r < 0) {
+        DISPLAYLEVEL(1, "%s: truncated or invalid LZ5 frame header\n", fileName);
+        return 1;
+    }
+    if (fi.isSkippable) {
+        if (json) {
+            printf("{\"file\":"); LZ5IO_printJsonString(fileName);
+            printf(",\"lz5\":true,\"skippable\":true,\"skippable_bytes\":%llu}\n", fi.contentSize);
+        } else {
+            printf("%s: LZ5 skippable frame, %llu bytes\n", fileName, fi.contentSize);
+        }
+        return 0;
+    }
+    if (json) {
+        printf("{\"file\":"); LZ5IO_printJsonString(fileName);
+        printf(",\"lz5\":true,\"skippable\":false,\"version\":%u,\"block_size_id\":%u,\"block_size\":%llu,"
+               "\"block_independent\":%s,\"block_checksum\":%s,\"content_checksum\":%s,\"content_size\":",
+               fi.version, fi.blockSizeID, LZ5IO_getBlockSizeBytes(fi.blockSizeID),
+               fi.blockIndep ? "true" : "false",
+               fi.blockChecksum ? "true" : "false",
+               fi.contentChecksum ? "true" : "false");
+        if (fi.hasContentSize) printf("%llu}\n", fi.contentSize);
+        else printf("null}\n");
+    } else {
+        printf("%s: LZ5 frame, version %u, block size %u (%llu KB), %s blocks, "
+               "block checksum %s, content checksum %s, content size ",
+               fileName, fi.version, fi.blockSizeID,
+               LZ5IO_getBlockSizeBytes(fi.blockSizeID) >> 10,
+               fi.blockIndep ? "independent" : "linked",
+               fi.blockChecksum ? "on" : "off",
+               fi.contentChecksum ? "xxh32" : "none");
+        if (fi.hasContentSize) printf("%llu\n", fi.contentSize);
+        else printf("unknown\n");
+    }
+    return 0;
+}
+
+int LZ5IO_selftest(void)
+{
+    static const int levels[] = { 0, 1, 6, 9, 15 };
+    size_t const srcSize = 300 KB;
+    unsigned char* src = (unsigned char*)malloc(srcSize);
+    size_t const bound = LZ5_compressBound(srcSize);
+    unsigned char* cmp = (unsigned char*)malloc(bound);
+    unsigned char* dec = (unsigned char*)malloc(srcSize + 64);
+    int failures = 0;
+    size_t i, lvl;
+    unsigned x = 2654435761U;
+
+    if (!src || !cmp || !dec) {
+        free(src); free(cmp); free(dec);
+        DISPLAYLEVEL(1, "selftest: not enough memory\n");
+        return 3;
+    }
+    for (i = 0; i < srcSize; i++) {
+        x = x * 1664525U + 1013904223U;
+        src[i] = (unsigned char)((i % 7 == 0) ? (unsigned char)(x >> 24)
+                                              : (unsigned char)"lz5-ex selftest "[i % 16]);
+    }
+    for (lvl = 0; lvl < sizeof(levels) / sizeof(levels[0]); lvl++) {
+        int const level = levels[lvl];
+        size_t cSize, dSize;
+        if (level == 0) cSize = (size_t)LZ5_compress_default((const char*)src, (char*)cmp, (int)srcSize, (int)bound);
+        else cSize = (size_t)LZ5_compress_HC((const char*)src, (char*)cmp, (int)srcSize, (int)bound, level);
+        if (cSize == 0) { failures++; DISPLAYLEVEL(1, "selftest: level %d did not compress\n", level); continue; }
+        dSize = (size_t)LZ5_decompress_safe((const char*)cmp, (char*)dec, (int)cSize, (int)srcSize);
+        if (dSize != srcSize || memcmp(src, dec, srcSize) != 0) {
+            failures++;
+            DISPLAYLEVEL(1, "selftest: level %d round trip mismatch\n", level);
+        }
+    }
+    {
+        LZ5F_preferences_t prefs;
+        size_t const frameBound = LZ5F_compressFrameBound(srcSize, NULL);
+        unsigned char* frame = (unsigned char*)malloc(frameBound);
+        size_t cSize;
+        memset(&prefs, 0, sizeof(prefs));
+        prefs.compressionLevel = 9;
+        cSize = LZ5F_compressFrame(frame, frameBound, src, srcSize, &prefs);
+        if (LZ5F_isError(cSize)) {
+            failures++;
+            DISPLAYLEVEL(1, "selftest: frame compression failed: %s\n", LZ5F_getErrorName(cSize));
+        } else {
+            LZ5F_decompressionContext_t dCtx;
+            size_t inPos = 0, outPos = 0;
+            size_t const outCap = srcSize + 64;
+            size_t next = 1;
+            if (LZ5F_isError(LZ5F_createDecompressionContext(&dCtx, LZ5F_VERSION))) {
+                failures++;
+                DISPLAYLEVEL(1, "selftest: cannot create frame context\n");
+            } else {
+                while (inPos < cSize && next != 0) {
+                    size_t inSize = cSize - inPos;
+                    size_t outSize = outCap - outPos;
+                    size_t const consumedBefore = inSize;
+                    next = LZ5F_decompress(dCtx, dec + outPos, &outSize, frame + inPos, &inSize, NULL);
+                    if (LZ5F_isError(next)) {
+                        failures++;
+                        DISPLAYLEVEL(1, "selftest: frame decode failed: %s\n", LZ5F_getErrorName(next));
+                        break;
+                    }
+                    inPos += consumedBefore - inSize;
+                    outPos += outSize;
+                }
+                LZ5F_freeDecompressionContext(dCtx);
+                if (outPos != srcSize || memcmp(src, dec, srcSize) != 0) {
+                    failures++;
+                    DISPLAYLEVEL(1, "selftest: frame round trip mismatch\n");
+                }
+            }
+        }
+        free(frame);
+    }
+    free(src); free(cmp); free(dec);
+    if (failures) {
+        DISPLAYLEVEL(1, "selftest: %d failure(s)\n", failures);
+        return 3;
+    }
+    printf("selftest: 5 levels and the frame API OK\n");
+    return 0;
+}
 
 
 /* Return 1 if both names designate the same file (same inode).
@@ -504,20 +1022,61 @@ static FILE* LZ5IO_openTempFile(const char* dstName)
 static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
 {
     int err;
-    if (g_tempFileName == NULL)   /* stdout or nul device */
-        return fclose(f);
+    if (g_tempFileName == NULL) {
+        if (g_verifyStdoutFile == f) {
+            int ok = 1;
+            long size;
+            if (fflush(f) != 0) ok = 0;
+            if (ok && g_verifySource == NULL) ok = 0;
+            if (ok) {
+                if (fseek(f, 0, SEEK_END) != 0) ok = 0;
+                size = (ok) ? ftell(f) : 0;
+                if (ok && (size < 0 || (unsigned long long)size > g_verifyMax)) ok = 2;
+            }
+            if (ok == 1) {
+                rewind(f);
+                if (LZ5IO_verifyAgainstSource(f, g_verifySource)) ok = 0;
+            }
+            if (ok == 1) {
+                unsigned char buffer[64 KB];
+                size_t n;
+                rewind(f);
+                while ((n = fread(buffer, 1, sizeof(buffer), f)) != 0)
+                    if (fwrite(buffer, 1, n, stdout) != n) { ok = 0; break; }
+            }
+            g_verifyStdoutFile = NULL;
+            fclose(f);
+            return (ok == 1) ? 0 : ok;   /* 2: exceeds --verify-max */
+        }
+        return fclose(f);   /* stdout or nul device */
+    }
 
     if (success) {
         if (fflush(f) != 0) success = 0;
 #if defined(_WIN32)
-        if (success && _commit(_fileno(f)) != 0) success = 0;
+        if (success && !g_noSync && _commit(_fileno(f)) != 0) success = 0;
 #else
-        if (success && fsync(fileno(f)) != 0) success = 0;
+        if (success && !g_noSync && fsync(fileno(f)) != 0) success = 0;
 #endif
     }
     err = fclose(f);
     g_tempOutputFile = NULL;
     if (success && err != 0) success = 0;
+
+    /* Verify the temporary against the source before publishing it. */
+    if (success && g_verifyEnabled && g_verifySource != NULL) {
+        FILE* verifyFile = fopen(g_tempFileName, "rb");
+        if (verifyFile == NULL) {
+            success = 0;
+        } else {
+            int const verifyResult = LZ5IO_verifyAgainstSource(verifyFile, g_verifySource);
+            fclose(verifyFile);
+            if (verifyResult != 0) {
+                DISPLAYLEVEL(1, "Verification failed: decoded output differs from %s\n", g_verifySource);
+                success = 0;
+            }
+        }
+    }
 
     if (!success) {
         LZ5IO_discardTempFile();
@@ -533,11 +1092,23 @@ static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
         LZ5IO_discardTempFile();
         return 1;
     }
-    LZ5IO_syncDir(dstName);
+    if (!g_noSync) LZ5IO_syncDir(dstName);
 #endif
     free(g_tempFileName);
     g_tempFileName = NULL;
     return 0;
+}
+
+
+static int LZ5IO_isDirectory(const char* fileName)
+{
+#if defined(_WIN32)
+    DWORD const attr = GetFileAttributesA(fileName);
+    return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat s;
+    return (stat(fileName, &s) == 0) && S_ISDIR(s.st_mode);
+#endif
 }
 
 
@@ -552,6 +1123,8 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
     }
     else
     {
+        if (LZ5IO_isDirectory(input_filename))
+            EXM_THROW(1, "Cannot read a directory : %s", input_filename);
         *pfinput = fopen(input_filename, "rb");
     }
 
@@ -564,8 +1137,13 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
     if (!strcmp (output_filename, stdoutmark))
     {
         DISPLAYLEVEL(4,"Using stdout for output\n");
-        *pfoutput = stdout;
-        SET_BINARY_MODE(stdout);
+        if (g_verifyStdout && g_verifyEnabled) {
+            *pfoutput = tmpfile();   /* buffer to verify before emitting */
+            if (*pfoutput != NULL) g_verifyStdoutFile = *pfoutput;
+        } else {
+            *pfoutput = stdout;
+            SET_BINARY_MODE(stdout);
+        }
         if (g_sparseFileSupport==1)
         {
             g_sparseFileSupport = 0;
@@ -696,6 +1274,23 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
     /* Init */
     memset(&prefs, 0, sizeof(prefs));
 
+    if (g_dryRun) {
+        DISPLAYLEVEL(2, "would compress %s -> %s\n", srcFileName, dstFileName);
+        return 0;
+    }
+
+    /* Verification needs the original; stdin cannot be read twice. */
+    g_verifySource = strcmp(srcFileName, stdinmark) ? srcFileName : NULL;
+    if (g_verifySource == NULL && g_verifyEnabled && g_displayLevel >= 2 && !g_verifyNotified) {
+        DISPLAY("Verification skipped: the input is not a seekable file\n");
+        g_verifyNotified = 1;
+    }
+    if (g_verifyEnabled && !g_verifyStdout && !strcmp(dstFileName, stdoutmark)
+        && g_displayLevel >= 2 && !g_verifyNotified) {
+        DISPLAY("Verification skipped: the output is stdout (use --verify to buffer)\n");
+        g_verifyNotified = 1;
+    }
+
     /* File check */
     if (LZ5IO_getFiles(srcFileName, dstFileName, &srcFile, &dstFile)) return 1;
 
@@ -774,13 +1369,21 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
 
     /* Release files (output is flushed, synced and renamed into place) */
     fclose (srcFile);
-    if (LZ5IO_closeOutput(dstFile, dstFileName, 1))
-        EXM_THROW(35, "Write error : cannot finalize %s", dstFileName);
+    {
+        int const finish = LZ5IO_closeOutput(dstFile, dstFileName, 1);
+        if (finish == 2)
+            EXM_THROW(2, "Compressed output exceeds --verify-max");
+        if (finish != 0)
+            EXM_THROW(35, "Write error : cannot finalize %s", dstFileName);
+    }
+    g_verifySource = NULL;
 
     /* Final Status */
     DISPLAYLEVEL(2, "\r%79s\r", "");
+    if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorResult());
     DISPLAYLEVEL(2, "Compressed %llu bytes into %llu bytes ==> %.2f%%\n",
         filesize, compressedfilesize, 100.0*(double)compressedfilesize/(double)(filesize + !filesize));   /* avoid division by zero */
+    if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorReset());
 
     return 0;
 }
@@ -817,9 +1420,9 @@ int LZ5IO_compressFilename(const char* srcFileName, const char* dstFileName, int
 int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix, int compressionLevel)
 {
     int i;
-    int missed_files = 0;
-    char* dstFileName = (char*)malloc(FNSPACE);
-    size_t ofnSize = FNSPACE;
+    volatile int missed_files = 0;
+    char* volatile dstFileName = (char*)malloc(FNSPACE);
+    volatile size_t ofnSize = FNSPACE;
     const size_t suffixSize = strlen(suffix);
     cRess_t ress;
 
@@ -830,11 +1433,30 @@ int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize,
     for (i=0; i<ifntSize; i++)
     {
         size_t ifnSize = strlen(inFileNamesTable[i]);
-        if (ofnSize <= ifnSize+suffixSize+1) { free(dstFileName); ofnSize = ifnSize + 20; dstFileName = (char*)malloc(ofnSize); if (dstFileName==NULL) exit(1); }
-        strcpy(dstFileName, inFileNamesTable[i]);
-        strcat(dstFileName, suffix);
+        if (g_outputDir != NULL) {
+            size_t const need = strlen(g_outputDir) + 1 + strlen(LZ5IO_basename(inFileNamesTable[i])) + suffixSize + 1;
+            if (ofnSize < need) { free(dstFileName); ofnSize = need; dstFileName = (char*)malloc(ofnSize); if (dstFileName==NULL) exit(1); }
+            sprintf(dstFileName, "%s/%s%s", g_outputDir, LZ5IO_basename(inFileNamesTable[i]), suffix);
+        } else {
+            if (ofnSize <= ifnSize+suffixSize+1) { free(dstFileName); ofnSize = ifnSize + 20; dstFileName = (char*)malloc(ofnSize); if (dstFileName==NULL) exit(1); }
+            strcpy(dstFileName, inFileNamesTable[i]);
+            strcat(dstFileName, suffix);
+        }
 
-        missed_files += LZ5IO_compressFilename_extRess(ress, inFileNamesTable[i], dstFileName, compressionLevel);
+        if (setjmp(g_fileErrorJmp) == 0) {
+            g_catchFileErrors = 1;
+            missed_files += LZ5IO_compressFilename_extRess(ress, inFileNamesTable[i], dstFileName, compressionLevel);
+            g_catchFileErrors = 0;
+        } else {
+            g_catchFileErrors = 0;
+            missed_files++;
+            (void)LZ5F_freeCompressionContext(ress.ctx);
+            if (LZ5F_isError(LZ5F_createCompressionContext(&ress.ctx, LZ5F_VERSION))) {
+                LZ5IO_freeCResources(ress);
+                free(dstFileName);
+                return missed_files;
+            }
+        }
     }
 
     /* Close & Free */
@@ -986,6 +1608,86 @@ static void LZ5IO_freeDResources(dRess_t ress)
 }
 
 
+/* Compare n decoded bytes with the source file. */
+static int LZ5IO_compareWithSource(FILE* fsrc, const void* decoded, size_t n)
+{
+    unsigned char buffer[64 KB];
+    while (n) {
+        size_t const chunk = (n > sizeof(buffer)) ? sizeof(buffer) : n;
+        if (fread(buffer, 1, chunk, fsrc) != chunk) return -1;
+        if (memcmp(buffer, decoded, chunk) != 0) return -1;
+        decoded = (const char*)decoded + chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+/* Decode fcmp and compare the result byte for byte with srcName.
+ * Returns 0 when identical, non-zero on any difference or error. */
+static int LZ5IO_verifyAgainstSource(FILE* fcmp, const char* srcName)
+{
+    FILE* fsrc = fopen(srcName, "rb");
+    dRess_t ress;
+    unsigned long long skipped;
+    int ok = 1;
+
+    if (fsrc == NULL) return -1;
+    ress = LZ5IO_createDResources();
+    for (;;) {
+        unsigned char magicBytes[MAGICNUMBER_SIZE];
+        unsigned magic;
+        LZ5F_errorCode_t next;
+        size_t inSize, outSize;
+        size_t r = fread(magicBytes, 1, MAGICNUMBER_SIZE, fcmp);
+        if (r == 0) break;
+        if (r != MAGICNUMBER_SIZE) { ok = 0; break; }
+        magic = LZ5IO_readLE32(magicBytes);
+        if (LZ5IO_isSkippableMagicNumber(magic)) {
+            unsigned char sizeBytes[4];
+            if (fread(sizeBytes, 1, 4, fcmp) != 4) { ok = 0; break; }
+            skipped = 0;
+            if (LZ5IO_skipBytes(fcmp, LZ5IO_readLE32(sizeBytes), &skipped)) { ok = 0; break; }
+            continue;
+        }
+        if (magic != LZ5IO_MAGICNUMBER) { ok = 0; break; }
+
+        inSize = MAGICNUMBER_SIZE;
+        outSize = 0;
+        next = LZ5F_decompress(ress.dCtx, ress.dstBuffer, &outSize, magicBytes, &inSize, NULL);
+        if (LZ5F_isError(next)) { ok = 0; break; }
+        if (outSize && LZ5IO_compareWithSource(fsrc, ress.dstBuffer, outSize)) { ok = 0; break; }
+
+        while (next) {
+            size_t readSize;
+            size_t pos = 0;
+            size_t decodedBytes = ress.dstBufferSize;
+            if (next > ress.srcBufferSize) next = ress.srcBufferSize;
+            readSize = fread(ress.srcBuffer, 1, next, fcmp);
+            if (!readSize) { ok = 0; break; }
+            while ((pos < readSize) || (decodedBytes == ress.dstBufferSize)) {
+                size_t remaining = readSize - pos;
+                decodedBytes = ress.dstBufferSize;
+                next = LZ5F_decompress(ress.dCtx, ress.dstBuffer, &decodedBytes,
+                                       (char*)(ress.srcBuffer) + pos, &remaining, NULL);
+                if (LZ5F_isError(next)) { ok = 0; break; }
+                pos += remaining;
+                if (decodedBytes && LZ5IO_compareWithSource(fsrc, ress.dstBuffer, decodedBytes)) {
+                    ok = 0;
+                    break;
+                }
+                if (!next) break;
+            }
+            if (!ok) break;
+        }
+        if (!ok) break;
+    }
+    if (ok && fgetc(fsrc) != EOF) ok = 0;
+    LZ5IO_freeDResources(ress);
+    fclose(fsrc);
+    return ok ? 0 : -1;
+}
+
+
 static unsigned long long LZ5IO_decompressLZ5F(dRess_t ress, FILE* srcFile, FILE* dstFile)
 {
     unsigned long long filesize = 0;
@@ -1027,6 +1729,8 @@ static unsigned long long LZ5IO_decompressLZ5F(dRess_t ress, FILE* srcFile, FILE
             {
                 /* Write Block */
                 filesize += decodedBytes;
+                if (g_maxOutput != 0 && filesize > g_maxOutput)
+                    EXM_THROW(1, "Decoded size exceeds --max-output");
                 DISPLAYUPDATE(2, "\rDecompressed : %u MB  ", (unsigned)(filesize>>20));
                 storedSkips = LZ5IO_fwriteSparse(dstFile, ress.dstBuffer, decodedBytes, storedSkips);
             }
@@ -1141,6 +1845,13 @@ static int LZ5IO_decompressFile_extRess(dRess_t ress, const char* input_filename
     FILE* foutput;
 
 
+    if (g_dryRun) {
+        DISPLAYLEVEL(2, "would decompress %s -> %s\n", input_filename, output_filename);
+        return 0;
+    }
+    if (strcmp(input_filename, stdinmark))
+        LZ5IO_checkDecodeLimits(input_filename);
+
     /* Init */
     if (LZ5IO_getFiles(input_filename, output_filename, &finput, &foutput))
         return 1;
@@ -1159,7 +1870,9 @@ static int LZ5IO_decompressFile_extRess(dRess_t ress, const char* input_filename
 
     /* Final Status */
     DISPLAYLEVEL(2, "\r%79s\r", "");
+    if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorResult());
     DISPLAYLEVEL(2, "Successfully decoded %llu bytes \n", filesize);
+    if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorReset());
 
     /* Close (output is flushed, synced and renamed into place) */
     fclose(finput);
@@ -1197,10 +1910,10 @@ int LZ5IO_decompressFilename(const char* input_filename, const char* output_file
 int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix)
 {
     int i;
-    int skippedFiles = 0;
-    int missingFiles = 0;
-    char* outFileName = (char*)malloc(FNSPACE);
-    size_t ofnSize = FNSPACE;
+    volatile int skippedFiles = 0;
+    volatile int missingFiles = 0;
+    char* volatile outFileName = (char*)malloc(FNSPACE);
+    volatile size_t ofnSize = FNSPACE;
     const size_t suffixSize = strlen(suffix);
     const char* suffixPtr;
     dRess_t ress;
@@ -1228,7 +1941,28 @@ int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSiz
         memcpy(outFileName, inFileNamesTable[i], ifnSize - suffixSize);
         outFileName[ifnSize-suffixSize] = '\0';
 
-        missingFiles += LZ5IO_decompressFile_extRess(ress, inFileNamesTable[i], outFileName);
+        if (g_outputDir != NULL) {
+            char* const joined = LZ5IO_joinDirPath(g_outputDir, outFileName);
+            if (joined == NULL) exit(1);
+            free(outFileName);
+            outFileName = joined;
+            ofnSize = strlen(joined) + 1;
+        }
+
+        if (setjmp(g_fileErrorJmp) == 0) {
+            g_catchFileErrors = 1;
+            missingFiles += LZ5IO_decompressFile_extRess(ress, inFileNamesTable[i], outFileName);
+            g_catchFileErrors = 0;
+        } else {
+            g_catchFileErrors = 0;
+            missingFiles++;
+            (void)LZ5F_freeDecompressionContext(ress.dCtx);
+            if (LZ5F_isError(LZ5F_createDecompressionContext(&ress.dCtx, LZ5F_VERSION))) {
+                LZ5IO_freeDResources(ress);
+                free(outFileName);
+                return missingFiles + skippedFiles;
+            }
+        }
     }
 
     LZ5IO_freeDResources(ress);

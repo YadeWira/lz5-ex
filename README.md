@@ -18,8 +18,9 @@ against it links against lz5-ex unchanged. Streams interchange with LZ5 1.5.0 in
 directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.5
 is faster than LZ5 1.5.0 at all 16 levels, with the same or smaller output.
 
-The `a`/`x` aliases of the common c-ex command line arrive with the next version; today
-`-z`/`-d` (and the positional form above) do the same. Documentation is in the [wiki].
+The common c-ex command line is included: `a`, `x`, `t`, `list`, `info`, `bench` and
+`selftest`, with `-o`, `--output-dir`, verification before publishing and the existing
+flags unchanged. Documentation is in the [wiki].
 
 ## What this line adds
 
@@ -35,7 +36,8 @@ The `a`/`x` aliases of the common c-ex command line arrive with the next version
 - **Safe writes** (after 1.5.5). The output is written to a temporary file in the same
   directory, synced and renamed into place, so an interrupted or failed run never leaves a
   truncated `.lz5`. Writing over the input is refused even with `-f`, also through a
-  symlink or hard link.
+  symlink or hard link. `a` decodes its own output and compares it with the source before
+  publishing it.
 - **Ready-made binaries** for Linux, macOS and Windows on the [releases] page, built and
   tested by the release workflow before they are attached.
 
@@ -94,16 +96,21 @@ See [Installing][wInstall].
 | `--[no-]sparse` | sparse output on files (default on) |
 | `lz5 -f` | overwrite an existing output; never the input itself |
 | `lz5 -V`, `-h`/`-H` | version, short/long help |
-| Next version | `a`, `x`, `t`, `list`, `info`, `bench`, `selftest` as aliases/additions; `--version` already works |
+| `lz5 a` / `x` / `t` | compress / decompress / verify (aliases of `-z`/`-d`/`-t`) |
+| `lz5 list` / `info` / `bench` / `selftest` | frames, description, benchmark, self test |
+| `-o FILE`, `--output-dir=DIR`, `-n/--dry-run` | exact output, output directory, dry run |
+| `--verify/--no-verify`, `--max-output`, `--max-memory` | verification and decode limits |
+| `--clean-temps`, `--no-sync`, `--json`, `--color`, `--progress` | temporaries, sync, JSON and presentation |
 
 With one name and standard output a terminal, the output is `FILE.lz5`; when stdout is
 redirected or piped, lz5 writes the frame to stdout (`lz5 f | ...`). Use two names or `-m`
 in scripts. Without `-f` an existing output is kept: lz5 asks only when stdin is a
 terminal, and otherwise refuses (exit 11). `lz5 -d -f` copies data that is not an LZ5
-frame through unchanged (`-t` never does). Exit status: 0 success; 1 a file could not be
-processed or a usage error; the specific numeric codes of the existing modes are
-documented in [doc/CLI.md](doc/CLI.md); 128 + the signal when killed, including 141 on a
-broken pipe. See [Using lz5][wUsing].
+frame through unchanged (`-t` never does). `a` verifies its own output against the source
+before publishing it. Exit status: 0 success; 1 a file could not be processed or a usage
+error; the specific numeric codes of the existing modes are documented in
+[doc/CLI.md](doc/CLI.md); 128 + the signal when killed, including 141 on a broken pipe.
+See [Using lz5][wUsing].
 
 ## Benchmarks
 

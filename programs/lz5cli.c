@@ -93,6 +93,103 @@ static unsigned displayLevel = 2;   /* 0 : no display ; 1: errors only ; 2 : dow
 ***************************************/
 static char* programName;
 
+/* c-ex common command line */
+typedef enum { CMD_NONE = 0, CMD_A, CMD_X, CMD_T, CMD_LIST, CMD_INFO, CMD_BENCH, CMD_SELFTEST } cliCommand;
+static int g_newCli = 0;          /* a common subcommand was used */
+static int g_json = 0;
+static cliCommand g_command = CMD_NONE;
+
+/* Parse a size with an optional K/M/G suffix (1024-based). */
+static unsigned long long LZ5IO_parseSize(const char* text, int* ok)
+{
+    unsigned long long value = 0;
+    const char* p = text;
+    *ok = 0;
+    if (p == NULL || *p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        if (value > (~0ULL) / 10) return 0;
+        value = value * 10 + (unsigned long long)(*p - '0');
+        p++;
+    }
+    if (*p == 'K' || *p == 'k') { value <<= 10; p++; }
+    else if (*p == 'M' || *p == 'm') { value <<= 20; p++; }
+    else if (*p == 'G' || *p == 'g') { value <<= 30; p++; }
+    if (*p == 'B' || *p == 'b') p++;
+    if (*p != 0) return 0;
+    *ok = 1;
+    return value;
+}
+
+/* dir + "/" + basename(path), allocated. */
+static char* LZ5IO_joinDir(const char* dir, const char* path)
+{
+    const char* base = path;
+    const char* p;
+    size_t len;
+    char* result;
+    for (p = path; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    len = strlen(dir) + 1 + strlen(base) + 1;
+    result = (char*)malloc(len);
+    if (result == NULL) return NULL;
+    strcpy(result, dir);
+    strcat(result, "/");
+    strcat(result, base);
+    return result;
+}
+
+static cliCommand LZ5IO_parseCommand(const char* arg)
+{
+    if (!strcmp(arg, "a")) return CMD_A;
+    if (!strcmp(arg, "x")) return CMD_X;
+    if (!strcmp(arg, "t")) return CMD_T;
+    if (!strcmp(arg, "list")) return CMD_LIST;
+    if (!strcmp(arg, "info")) return CMD_INFO;
+    if (!strcmp(arg, "bench")) return CMD_BENCH;
+    if (!strcmp(arg, "selftest")) return CMD_SELFTEST;
+    return CMD_NONE;
+}
+
+static void LZ5IO_commandUsage(cliCommand command)
+{
+    switch (command) {
+    case CMD_A:
+        DISPLAY("Usage : %s a [options] FILE [FILE] [OUTPUT]\n", programName);
+        DISPLAY("  Compress. One name: FILE.lz5 (or stdout when redirected);\n"
+                "  two names: INPUT OUTPUT; more files: -m or --output-dir.\n");
+        break;
+    case CMD_X:
+        DISPLAY("Usage : %s x [options] FILE [FILE] [OUTPUT]\n", programName);
+        DISPLAY("  Decompress. One name: FILE.lz5 -> FILE; two names: INPUT OUTPUT.\n");
+        break;
+    case CMD_T:
+        DISPLAY("Usage : %s t [options] FILE...\n", programName);
+        DISPLAY("  Decode and verify in memory; write nothing.\n");
+        break;
+    case CMD_LIST:
+        DISPLAY("Usage : %s list [options] FILE...\n", programName);
+        DISPLAY("  One line per frame: original and compressed size, block size, CRC.\n"
+                "  --json prints one JSON object per frame.\n");
+        break;
+    case CMD_INFO:
+        DISPLAY("Usage : %s info [options] FILE...\n", programName);
+        DISPLAY("  Describe an LZ5 frame, or say \"not an LZ5 stream\" (exit 0).\n"
+                "  --json prints one JSON object per file.\n");
+        break;
+    case CMD_BENCH:
+        DISPLAY("Usage : %s bench [options] FILE...\n", programName);
+        DISPLAY("  Measure compression and decompression on this machine (-i# loops).\n");
+        break;
+    case CMD_SELFTEST:
+        DISPLAY("Usage : %s selftest\n", programName);
+        DISPLAY("  In-memory round trips of the block, HC and frame APIs.\n");
+        break;
+    default:
+        break;
+    }
+    DISPLAY("General help: %s -h\n", programName);
+}
+
 
 /**************************************
 *  Exceptions
@@ -160,6 +257,26 @@ static int usage_advanced(void)
     DISPLAY( "Benchmark arguments :\n");
     DISPLAY( " -b     : benchmark file(s)\n");
     DISPLAY( " -i#    : iteration loops [1-9](default : 3), benchmark mode only\n");
+    DISPLAY( "\nCommands (c-ex common line):\n");
+    DISPLAY( " a FILE...      : compress (alias of -z)\n");
+    DISPLAY( " x FILE...      : decompress (alias of -d)\n");
+    DISPLAY( " t FILE...      : decode and verify, write nothing\n");
+    DISPLAY( " list FILE...   : one line per frame (--json for JSON)\n");
+    DISPLAY( " info FILE...   : describe a file; exit 0 when it is not an LZ5 stream\n");
+    DISPLAY( " bench FILE...  : benchmark (same as -b)\n");
+    DISPLAY( " selftest       : in-memory block, HC and frame round trips\n");
+    DISPLAY( "\nCommon options:\n");
+    DISPLAY( " -o FILE           : exact output path\n");
+    DISPLAY( " --output-dir=DIR  : put automatic output names in DIR\n");
+    DISPLAY( " -n, --dry-run     : show what would be done, write nothing\n");
+    DISPLAY( " --max-output=SIZE : refuse to decode more than SIZE (K/M/G suffixes)\n");
+    DISPLAY( " --max-memory=SIZE : refuse a frame whose block size exceeds SIZE\n");
+    DISPLAY( " --verify, --no-verify : verify compression before publishing (default: on for files)\n");
+    DISPLAY( " --verify-max=SIZE : buffered output limit for --verify with --stdout (default 64M)\n");
+    DISPLAY( " --clean-temps     : remove this program's temporaries older than 1 hour\n");
+    DISPLAY( " --no-sync         : skip fsync and directory sync\n");
+    DISPLAY( " --color=auto|always|never, --progress=auto|always|never, --no-progress\n");
+    DISPLAY( " --json            : JSON output for list and info\n");
     EXTENDED_HELP;
     return 0;
 }
@@ -214,11 +331,43 @@ static int usage_longhelp(void)
     return 0;
 }
 
+static void version_advanced(void)
+{
+    DISPLAY(WELCOME_MESSAGE);
+#if defined(_MSC_VER)
+    DISPLAY("Compiler: MSVC %d, ", (int)_MSC_VER);
+#elif defined(__clang__)
+    DISPLAY("Compiler: clang %s, ", __clang_version__);
+#elif defined(__GNUC__)
+    DISPLAY("Compiler: gcc %s, ", __VERSION__);
+#else
+    DISPLAY("Compiler: unknown, ");
+#endif
+#if defined(_WIN32)
+    DISPLAY("system: Windows, ");
+#elif defined(__APPLE__)
+    DISPLAY("system: macOS, ");
+#elif defined(__linux__)
+    DISPLAY("system: Linux, ");
+#else
+    DISPLAY("system: unknown, ");
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    DISPLAY("x86_64\n");
+#elif defined(__i386__) || defined(_M_IX86)
+    DISPLAY("x86\n");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    DISPLAY("arm64\n");
+#else
+    DISPLAY("unknown architecture\n");
+#endif
+}
+
 static int badusage(void)
 {
     DISPLAYLEVEL(1, "Incorrect parameters\n");
     if (displayLevel >= 1) usage();
-    exit(1);
+    exit(g_newCli ? 2 : 1);
 }
 
 
@@ -239,9 +388,13 @@ int main(int argc, char** argv)
         forceCompress=0,
         main_pause=0,
         multiple_inputs=0,
+        collectAll=0,
+        endOfOptions=0,
         operationResult=0;
     const char* input_filename=0;
     const char* output_filename=0;
+    const char* outputDir=0;
+    int outputExplicit=0, cleanTemps=0, verifyExplicit=0;
     char* dynNameSpace=0;
     const char** inFileNames = NULL;
     unsigned ifnIdx=0;
@@ -258,12 +411,51 @@ int main(int argc, char** argv)
     if (!strcmp(programName, LZ5CAT)) { decode=1; forceStdout=1; output_filename=stdoutmark; displayLevel=1; }
     if (!strcmp(programName, UNLZ5)) { decode=1; }
 
+    /* c-ex common commands: the first bare argument may be a command */
+    {
+        int k;
+        int afterDoubleDash = 0;
+        for (k=1; k<argc; k++) {
+            if (!afterDoubleDash && !strcmp(argv[k], "--")) { afterDoubleDash = 1; continue; }
+            if (afterDoubleDash) break;
+            if (argv[k][0]=='-' && argv[k][1]!=0) continue;   /* option; '-' itself is a bare token */
+            break;
+        }
+        if (k < argc && !afterDoubleDash) {
+            cliCommand const command = LZ5IO_parseCommand(argv[k]);
+            if (command != CMD_NONE) {
+                g_command = command;
+                g_newCli = 1;
+                for (; k<argc-1; k++) argv[k] = argv[k+1];
+                argc--;
+            }
+        }
+    }
+    if (g_command == CMD_A) { decode = 0; forceCompress = 1; }
+    if (g_command == CMD_X) { decode = 1; }
+    if (g_command == CMD_T) { decode = 1; LZ5IO_setOverwrite(1); output_filename = nulmark; }
+    if (g_command == CMD_BENCH) { bench = 1; multiple_inputs = 1; if (inFileNames == NULL) inFileNames = (const char**)malloc(argc * sizeof(char*)); }
+    if (g_command == CMD_LIST || g_command == CMD_INFO) {
+        collectAll = 1;
+        if (inFileNames == NULL) inFileNames = (const char**)malloc(argc * sizeof(char*));
+    }
+    if (g_command != CMD_NONE) {
+        for (i=1; i<argc; i++)
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                LZ5IO_commandUsage(g_command);
+                return 0;
+            }
+    }
+
     /* command switches */
     for(i=1; i<argc; i++)
     {
         char* argument = argv[i];
 
         if(!argument) continue;   /* Protection if argument empty */
+
+        if (!endOfOptions && !strcmp(argument, "--")) { endOfOptions = 1; continue; }
+        if (endOfOptions) goto _positional;
 
         /* long commands (--long-word) */
         if (!strcmp(argument,  "--compress")) { forceCompress = 1; continue; }
@@ -283,7 +475,67 @@ int main(int argc, char** argv)
         if (!strcmp(argument,  "--no-sparse")) { LZ5IO_setSparseFile(0); continue; }
         if (!strcmp(argument,  "--verbose")) { displayLevel=4; continue; }
         if (!strcmp(argument,  "--quiet")) { if (displayLevel) displayLevel--; continue; }
-        if (!strcmp(argument,  "--version")) { DISPLAY(WELCOME_MESSAGE); return 0; }
+        if (!strcmp(argument,  "--json")) { g_json = 1; continue; }
+        if (!strcmp(argument,  "--version")) { version_advanced(); return 0; }
+        if (!strcmp(argument,  "--help")) { usage_advanced(); return 0; }
+        if (!strncmp(argument, "--output-dir=", 13)) { outputDir = argument + 13; LZ5IO_setOutputDir(outputDir); continue; }
+        if (!strcmp(argument,  "--output-dir")) { if (i + 1 >= argc) badusage(); outputDir = argv[++i]; LZ5IO_setOutputDir(outputDir); continue; }
+        if (!strncmp(argument, "--max-output=", 13)) {
+            int ok; unsigned long long const v = LZ5IO_parseSize(argument + 13, &ok);
+            if (!ok) badusage();
+            LZ5IO_setMaxOutput(v);
+            continue;
+        }
+        if (!strcmp(argument,  "--max-output")) {
+            int ok; unsigned long long v;
+            if (i + 1 >= argc) badusage();
+            v = LZ5IO_parseSize(argv[++i], &ok);
+            if (!ok) badusage();
+            LZ5IO_setMaxOutput(v);
+            continue;
+        }
+        if (!strncmp(argument, "--max-memory=", 13)) {
+            int ok; unsigned long long const v = LZ5IO_parseSize(argument + 13, &ok);
+            if (!ok) badusage();
+            LZ5IO_setMaxMemory(v);
+            continue;
+        }
+        if (!strcmp(argument,  "--max-memory")) {
+            int ok; unsigned long long v;
+            if (i + 1 >= argc) badusage();
+            v = LZ5IO_parseSize(argv[++i], &ok);
+            if (!ok) badusage();
+            LZ5IO_setMaxMemory(v);
+            continue;
+        }
+        if (!strncmp(argument, "--verify-max=", 13)) {
+            int ok; unsigned long long const v = LZ5IO_parseSize(argument + 13, &ok);
+            if (!ok) badusage();
+            LZ5IO_setVerifyMax(v);
+            continue;
+        }
+        if (!strcmp(argument,  "--verify")) { LZ5IO_setVerify(1); verifyExplicit = 1; continue; }
+        if (!strcmp(argument,  "--no-verify")) { LZ5IO_setVerify(0); continue; }
+        if (!strcmp(argument,  "--dry-run")) { LZ5IO_setDryRun(1); continue; }
+        if (!strcmp(argument,  "--no-sync")) { LZ5IO_setNoSync(1); continue; }
+        if (!strcmp(argument,  "--clean-temps")) { cleanTemps = 1; continue; }
+        if (!strcmp(argument,  "--no-progress")) { LZ5IO_setProgressMode(2); continue; }
+        if (!strncmp(argument, "--progress=", 11)) {
+            const char* v = argument + 11;
+            if (!strcmp(v, "auto")) LZ5IO_setProgressMode(0);
+            else if (!strcmp(v, "always")) LZ5IO_setProgressMode(1);
+            else if (!strcmp(v, "never")) LZ5IO_setProgressMode(2);
+            else badusage();
+            continue;
+        }
+        if (!strncmp(argument, "--color=", 8)) {
+            const char* v = argument + 8;
+            if (!strcmp(v, "auto")) LZ5IO_setColorMode(0);
+            else if (!strcmp(v, "always")) LZ5IO_setColorMode(1);
+            else if (!strcmp(v, "never")) LZ5IO_setColorMode(2);
+            else badusage();
+            continue;
+        }
         if (!strcmp(argument,  "--keep")) { continue; }   /* keep source file (default anyway; just for xz/lzma compatibility) */
 
 
@@ -317,7 +569,7 @@ int main(int argc, char** argv)
                 switch(argument[0])
                 {
                     /* Display help */
-                case 'V': DISPLAY(WELCOME_MESSAGE); goto _cleanup;   /* Version */
+                case 'V': version_advanced(); goto _cleanup;   /* Version */
                 case 'h': usage_advanced(); goto _cleanup;
                 case 'H': usage_longhelp(); goto _cleanup;
 
@@ -344,6 +596,17 @@ int main(int argc, char** argv)
 
                     /* keep source file (default anyway, so useless) (for xz/lzma compatibility) */
                 case 'k': break;
+
+                    /* Exact output path (c-ex common option) */
+                case 'o':
+                    if (argument[1] != 0) badusage();   /* values are separate or with =, never glued */
+                    if (i + 1 >= argc) badusage();
+                    output_filename = argv[++i];
+                    outputExplicit = 1;
+                    break;
+
+                    /* Dry run (c-ex common option) */
+                case 'n': LZ5IO_setDryRun(1); break;
 
                     /* Modify Block Properties */
                 case 'B':
@@ -413,12 +676,15 @@ int main(int argc, char** argv)
         }
 
         /* Store in *inFileNames[] if -m is used. */
+_positional:
+        if (collectAll) { inFileNames[ifnIdx++]=argument; continue; }
         if (multiple_inputs) { inFileNames[ifnIdx++]=argument; continue; }
 
         /* Store first non-option arg in input_filename to preserve original cli logic. */
         if (!input_filename) { input_filename=argument; continue; }
 
         /* Second non-option arg in output_filename to preserve original cli logic. */
+        if (outputExplicit) badusage();
         if (!output_filename)
         {
             output_filename=argument;
@@ -426,8 +692,18 @@ int main(int argc, char** argv)
             continue;
         }
 
-        /* 3rd non-option arg should not exist */
+        /* A third positional argument is a usage error for the common commands. */
+        if (g_newCli && !multiple_inputs) badusage();
         DISPLAYLEVEL(1, "Warning : %s won't be used ! Do you want multiple input files (-m) ? \n", argument);
+    }
+
+    if (cleanTemps) {
+        int removed = 0;
+        removed += LZ5IO_cleanTemps(NULL);
+        if (outputDir != NULL) removed += LZ5IO_cleanTemps(outputDir);
+        DISPLAYLEVEL(2, "Removed %d old temporary file(s)\n", removed);
+        /* --clean-temps alone is an action, not a compression request. */
+        if (g_command == CMD_NONE && input_filename == NULL && ifnIdx == 0) return 0;
     }
 
     DISPLAYLEVEL(3, WELCOME_MESSAGE);
@@ -435,6 +711,34 @@ int main(int argc, char** argv)
 
     /* -m and -b take their files from the command line : there must be one */
     if (multiple_inputs && (ifnIdx == 0)) { DISPLAYLEVEL(1, "%s needs at least one file name\n", bench ? "-b" : "-m"); badusage(); }
+    if (multiple_inputs && outputExplicit) { DISPLAYLEVEL(1, "-o cannot be combined with multiple files\n"); badusage(); }
+
+    /* Commands that do not go through the compressor/decompressor */
+    if (g_command == CMD_SELFTEST) {
+        int result;
+        if (ifnIdx || input_filename || output_filename) badusage();
+        LZ5IO_setNotificationLevel(displayLevel);
+        free((void*)inFileNames);
+        result = LZ5IO_selftest();
+        return result;
+    }
+    if (g_command == CMD_LIST || g_command == CMD_INFO) {
+        int failures = 0;
+        unsigned k;
+        if (ifnIdx == 0) {
+            DISPLAYLEVEL(1, "%s needs at least one file name\n", g_command == CMD_LIST ? "list" : "info");
+            badusage();
+        }
+        LZ5IO_setNotificationLevel(displayLevel);
+        for (k=0; k<ifnIdx; k++) {
+            int const rc = (g_command == CMD_LIST)
+                ? LZ5IO_listFileName(inFileNames[k], g_json)
+                : LZ5IO_infoFileName(inFileNames[k], g_json);
+            if (rc) failures = 1;
+        }
+        free((void*)inFileNames);
+        return failures ? 1 : 0;
+    }
 
     /* No input filename ==> use stdin */
     if (multiple_inputs) input_filename = inFileNames[0], output_filename = (const char*)(inFileNames[0]);
@@ -458,7 +762,7 @@ int main(int argc, char** argv)
     /* No output filename ==> try to select one automatically (when possible) */
     while (!output_filename)
     {
-        if (!IS_CONSOLE(stdout)) { output_filename=stdoutmark; break; }   /* Default to stdout whenever possible (i.e. not a console) */
+        if (!IS_CONSOLE(stdout) && outputDir == NULL) { output_filename=stdoutmark; break; }   /* Default to stdout whenever possible (i.e. not a console) */
         if ((!decode) && !(forceCompress))   /* auto-determine compression or decompression, based on file extension */
         {
             size_t l = strlen(input_filename);
@@ -489,6 +793,24 @@ int main(int argc, char** argv)
             output_filename = dynNameSpace;
             DISPLAYLEVEL(2, "Decoding file %s \n", output_filename);
         }
+    }
+
+    /* --output-dir applies to automatic names only; -o and explicit names win. */
+    if (outputDir != NULL && dynNameSpace != NULL) {
+        char* joined = LZ5IO_joinDir(outputDir, dynNameSpace);
+        if (joined == NULL) exit(1);
+        free(dynNameSpace);
+        dynNameSpace = joined;
+        output_filename = joined;
+    }
+
+    /* --verify with --stdout buffers the output up to --verify-max. */
+    if (verifyExplicit && !decode && !strcmp(output_filename, stdoutmark)) {
+        if (!strcmp(input_filename, stdinmark)) {
+            DISPLAYLEVEL(1, "--verify requires a file input\n");
+            badusage();
+        }
+        LZ5IO_setVerifyStdout(1);
     }
 
     /* Check if output is defined as console; trigger an error in this case */

@@ -1,71 +1,101 @@
 # lz5 command line
 
 Reference for `programs/lz5`. The same options and exit codes apply to the 32-bit build.
+`lz5cat` and `unlz5` keep their historical behaviour.
 
-## Usage
+## Commands
 
-```
-lz5 [options] [input [output]]
-```
+| Command | What it does |
+|---|---|
+| `lz5 a FILE...` | compress (alias of `-z`) |
+| `lz5 x FILE...` | decompress (alias of `-d`) |
+| `lz5 t FILE...` | decode and verify in memory; write nothing |
+| `lz5 list FILE...` | one line per frame: original size if stored, compressed size, block size, CRC |
+| `lz5 info FILE...` | describe a file; `not an LZ5 stream` with exit 0 |
+| `lz5 bench FILE...` | measure compression and decompression on this machine |
+| `lz5 selftest` | in-memory block, HC and frame round trips |
+| `lz5 --version`, `-V` | version, compiler, system and architecture |
+| `lz5 --help`, `-h` | general help; `lz5 a --help` for one command |
 
-`input` and `output` are positional. With one name, an output file is derived only when
-standard output is a terminal: `file` becomes `file.lz5` when compressing and `file.lz5`
-becomes `file` when decompressing. When stdout is redirected or piped, the compressed or
-decompressed data goes to stdout instead. With two names, the second is the exact output
-path. `-` (or `stdin`/`stdout`) selects standard input or output; with neither name lz5
-reads standard input and writes standard output.
+The first bare argument equal to a command is the command; a file with that name is
+`./a` or comes after `--`. Options may precede it, but a value given as a separate
+argument (for example `-o out`) ends the search, so put the command first in that case.
+
+`a` and `x` take one name (automatic output), two names (`INPUT OUTPUT`), or several
+with `-m`. A third positional without `-m` is a usage error. `list` and `info` accept
+`--json`.
 
 ## Options
 
 | Option | Meaning |
 |---|---|
-| `-0` ... `-15` | compression level (default `-0`); levels above 15 act as 15 |
+| `-0` ... `-15` | compression level (default `-0`); above 15 acts as 15 |
 | `-d`, `--decompress`, `--uncompress` | decompress (default for a `.lz5` name) |
 | `-z`, `--compress` | force compression, even for a `.lz5` input |
-| `-t`, `--test` | decompress in memory and verify; write nothing |
-| `-f`, `--force` | overwrite an existing output without asking |
-| `--no-force` | undo a previous `-f` |
+| `-t`, `--test` | decode and verify; write nothing |
+| `-f`, `--force` | overwrite an existing output; `--no-force` undoes it |
+| `-o FILE` | exact output path (value separate or with `=`, never glued) |
+| `--output-dir=DIR` | put automatic output names inside `DIR` |
 | `-c`, `--stdout`, `--to-stdout` | write to standard output |
 | `-m`, `--multiple` | several input files, each to its automatic name |
-| `-B#` | block size: 1..7 = 64 KB, 256 KB, 1 MB, 4 MB, 16 MB, 64 MB, 256 MB (default 4) |
-| `-k`, `--keep` | accepted for xz/lzma compatibility; the source is always kept |
+| `-B#` | block size 1..7 = 64 KB, 256 KB, 1 MB, 4 MB (default), 16 MB, 64 MB, 256 MB |
 | `--no-frame-crc`, `--frame-crc` | do not store / store the frame checksum (stored by default) |
 | `--content-size`, `--no-content-size` | store the original size in the frame header |
 | `--[no-]sparse` | sparse output on files (default on; always off on stdout) |
+| `--verify`, `--no-verify` | verify compression before publishing (default on for file outputs) |
+| `--verify-max=SIZE` | limit for `--verify` with `--stdout` (default 64 MB) |
+| `--max-output=SIZE` | stop decoding above SIZE bytes |
+| `--max-memory=SIZE` | refuse a frame whose block size exceeds SIZE |
+| `-n`, `--dry-run` | show what would be done, write nothing |
+| `--clean-temps` | remove this program's temporaries older than one hour |
+| `--no-sync` | skip `fsync`/`_commit` and the directory sync |
+| `--color=auto\|always\|never` | colour for errors and results (auto: TTY, not `NO_COLOR`, not `TERM=dumb`) |
+| `--progress=auto\|always\|never`, `--no-progress` | progress on stderr (auto: TTY only) |
+| `--json` | JSON lines for `list` and `info` |
 | `-v`, `--verbose` | verbose messages |
 | `-q`, `--quiet` | suppress warnings; `-qq` also suppresses errors |
 | `-b` | benchmark the input files; `-i#` sets the iterations (1..9) |
-| `-V`, `--version` | print the version and exit |
+| `-V`, `--version` | version and build information |
 | `-h`, `-H` | short and long help |
 
-`-d -f` copies data that is not an LZ5 frame through unchanged. `-t` never copies: a name
-that is not an LZ5 frame is rejected.
+Sizes accept `K`, `M`, `G` (1024-based). Values of the new options take `=` or a space;
+glued forms are refused. Upstream flags keep their glued forms (`-19`, `-B4`, `-i3`).
 
-## Files and safety
+## Output names and pipes
 
-- **The output is never the input.** Writing to the same file is refused, also with `-f`,
-  and also when the output is a symlink or hard link to the input, or when standard input
-  is redirected from the output file. Detected by file identity (`st_dev`/`st_ino` on
-  POSIX; volume serial and file index on Windows).
-- **Writes are atomic.** A file output goes to a temporary in the same directory, is
-  flushed, synced (`fsync`/`_commit`) and renamed into place. A failed, interrupted or
-  killed run leaves at most a temporary file (`<output>.tmp.XXXXXX`), never a truncated
-  file with the final name. On a signal the temporary is removed before the process exits.
-- **Pipes are not durable.** With `-c`/stdout there is no temporary and no rename.
-  A broken pipe ends with signal 13 (status 141).
-- Without `-f`, an existing output is kept: lz5 asks only when stdin is a terminal;
-  otherwise it refuses with exit 11. `-f` replaces it after the new output has been
-  written successfully.
-- `-t` and the special output name `null` (`nul` on Windows) write nothing and need no
-  `-f`.
+`-o` sets the exact path and cannot be combined with `-m`. Without it, and with
+`--output-dir`, an automatic name is built inside that directory. Without either, an
+automatic name is used only when standard output is a terminal (`file` → `file.lz5`,
+`file.lz5` → `file`); when stdout is redirected or piped, the data goes to stdout. `-` (or
+`stdin`/`stdout`) selects standard input or output.
+
+## What `a`, `x` and `t` guarantee
+
+- **`a` verifies before publishing** a file output: it decodes its own temporary and
+  compares it with the source, and only renames it into place if they match. The source
+  must be a seekable file; with `--stdout` verification is off unless `--verify` is given,
+  in which case the output is buffered up to `--verify-max` (or exit 2 if it does not fit).
+  `--no-verify` disables it.
+- **`x` and `t` check what the frame can prove**: the declared content size against
+  `--max-output` and the block size against `--max-memory` before decoding, then the
+  decode, then the XXH32 content checksum when the frame carries it.
+- **Output = input is refused even with `-f`**, by path, symlink, hard link, or stdin
+  redirected from the output.
+- **Atomic writes**: a temporary in the same directory, `fsync`/`_commit`, `rename` into
+  place, and a directory sync. A failed or interrupted run leaves at most a
+  `<output>.tmp.XXXXXX`; the final name is never truncated. Signals remove the temporary.
+- **Several files**: a failure does not stop the run; it continues and exits 1 at the end.
+  An empty file is valid; a directory as input, or a missing input, is an error.
 
 ## Exit status
 
 | Status | Meaning |
 |---|---|
 | 0 | success |
-| 1 | a file could not be processed; usage error; refused to overwrite the input |
-| 11, 12 | output exists and cannot be overwritten, or the user answered no |
+| 1 | a file could not be processed, a usage error in the legacy syntax, or the output is the input |
+| 2 | usage error of the common commands (`a`, `x`, `t`, `list`, `info`, `bench`, `selftest`) |
+| 3 | an internal error or a failed `selftest` (`This is a bug in lz5 ...`) |
+| 11, 12 | an existing output was kept |
 | 13 | cannot open the output |
 | 30-38 | compression setup, header, block or end-of-stream write error |
 | 40-44 | frame header cannot be read (44: the data is not an LZ5 stream) |
@@ -74,7 +104,25 @@ that is not an LZ5 frame is rejected.
 | 69-75 | decoded-block write or sparse-seek error |
 | 128 + signal | killed by a signal (130 Ctrl+C, 141 broken pipe) |
 
-Codes 11-75 are the numbers the existing modes have always used; they are kept for
-compatibility. The common c-ex commands (`a`, `x`, `info`, `bench`, `selftest`) added in
-the next version use 0/1/2/3 as the family standard says, and leave these codes untouched
-in the existing modes.
+The numeric codes 11-75 are the ones the existing modes have always used; they are kept in
+the legacy syntax and in the `a`/`x`/`t` aliases so that scripts do not change. Usage errors
+of the new commands use 2, and internal errors 3.
+
+## Determinism and threads
+
+There is no multithreading: the same input, level and pointer size produce the same bytes.
+32-bit and 64-bit builds may choose different matches; both are valid and interoperable.
+
+## Examples
+
+```sh
+lz5 a -9 file                      # file.lz5
+lz5 x file.lz5                     # file
+lz5 t file.lz5                     # verify, write nothing
+lz5 list --json file.lz5           # one JSON object per frame
+lz5 info /etc/hostname             # "not an LZ5 stream", exit 0
+lz5 a -o out.lz5 file              # exact output
+lz5 a -m --output-dir out a b      # out/a.lz5, out/b.lz5
+tar cf - dir | lz5 -12 > dir.lz5   # pipes
+lz5 selftest                       # in-memory round trips
+```
