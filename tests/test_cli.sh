@@ -428,8 +428,9 @@ refuse "t --stdout is refused"                 sh -c '"$0" -q t --stdout c0.lz5 
 check "with --, it is the file t"                            sh -c 'cd dd && "$0" -q -dc -- t </dev/null | cmp -s - ../text' "$LZ5"
 check  "--version names the compiler and the system"         sh -c '"$0" --version 2>&1 | grep -q "Compiler:"' "$LZ5"
 
-# --json is valid UTF-8 whatever the file name (bytes that are not UTF-8 become \ufffd)
-if [ $iswin -eq 0 ]; then
+# --json is valid UTF-8 whatever the file name (bytes that are not UTF-8 become \ufffd).
+# Only where such a name can exist: APFS (macOS) refuses it, and so does Windows.
+if [ $iswin -eq 0 ] && ( : > "$(printf 'n\xf5probe')" ) 2>/dev/null; then
     cp c0.lz5 "$(printf 'n\xf5m.lz5')";             "$LZ5" -q list --json "$(printf 'n\xf5m.lz5')"             > j1.out 2>/dev/null
     cp c0.lz5 "$(printf 'n\xe0\x80\x80m.lz5')";     "$LZ5" -q list --json "$(printf 'n\xe0\x80\x80m.lz5')"     > j2.out 2>/dev/null
     cp c0.lz5 "$(printf 'n\xed\xa0\x80m.lz5')";     "$LZ5" -q list --json "$(printf 'n\xed\xa0\x80m.lz5')"     > j3.out 2>/dev/null
