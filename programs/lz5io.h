@@ -54,6 +54,8 @@ int LZ5IO_decompressFilename(const char* input_filename, const char* output_file
 
 int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix, int compressionlevel);
 int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSize, const char* suffix);
+int LZ5IO_setTestOnly(int enable);        /* t: verify, never write, whatever the output name */
+int LZ5IO_setQuietExplicit(int enable);   /* -q was given: the notices stay silent too */
 
 /* Frame inspection and self test (c-ex common CLI) */
 int LZ5IO_listFileName(const char* fileName, int json);

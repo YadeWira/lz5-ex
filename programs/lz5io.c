@@ -70,6 +70,7 @@
 #include <signal.h>    /* signal, raise */
 #include <setjmp.h>    /* setjmp, longjmp */
 #include <ctype.h>     /* isalnum */
+#include <errno.h>     /* errno, EEXIST */
 #include <time.h>      /* clock */
 #include <sys/types.h> /* stat64 */
 #include <sys/stat.h>  /* stat64 */
@@ -77,14 +78,23 @@
 #include "lz5.h"       /* still required for legacy format */
 #include "lz5hc.h"     /* still required for legacy format */
 #include "lz5frame.h"
+#include "xxhash.h"    /* header checksum for list/info */
 
 #if defined(_WIN32)
 #  include <windows.h>   /* MoveFileExA, GetFileInformationByHandle */
-#  include <io.h>        /* _commit, _fileno */
+#  include <io.h>        /* _commit, _fileno, _open_osfhandle */
+#  include <process.h>   /* _getpid */
+#  include <stdint.h>   /* intptr_t */
 #else
 #  include <unistd.h>    /* fsync, close */
-#  include <fcntl.h>     /* open */
+#  include <fcntl.h>     /* open, AT_FDCWD */
 #  include <dirent.h>    /* --clean-temps */
+#  if defined(__linux__)
+#    include <sys/syscall.h>   /* SYS_renameat2 */
+#    ifndef RENAME_NOREPLACE
+#      define RENAME_NOREPLACE (1U << 0)
+#    endif
+#  endif
 #endif
 
 
@@ -127,12 +137,7 @@
 #define DISPLAYLEVEL(l, ...) if (g_displayLevel>=l) { DISPLAY(__VA_ARGS__); }
 static int g_displayLevel = 0;   /* 0 : no display  ; 1: errors  ; 2 : + result + interaction + warnings ; 3 : + progression; 4 : + information */
 
-#define DISPLAYUPDATE(l, ...) if (g_displayLevel>=l && LZ5IO_progressEnabled()) { \
-            if ((LZ5IO_GetMilliSpan(g_time) > refreshRate) || (g_displayLevel>=4)) \
-            { g_time = clock(); DISPLAY(__VA_ARGS__); \
-            if (g_displayLevel>=4) fflush(stdout); } }
-static const unsigned refreshRate = 150;
-static clock_t g_time = 0;
+static const unsigned refreshRate = 100;   /* ms between two progress lines; the standard asks for at least 100 */
 
 
 /**************************************
@@ -173,21 +178,57 @@ static int LZ5IO_verifyAgainstSource(FILE* fcmp, const char* srcName);   /* defi
  * so an interrupted or failed run never leaves a truncated final file. */
 static char* g_tempFileName = NULL;
 static FILE* g_tempOutputFile = NULL;   /* open handle of the temporary, if any */
+static FILE* g_pendingInput = NULL;     /* input stream open for the current file */
+static FILE* g_pendingOutput = NULL;    /* direct output stream open for the current file */
+static char* g_resolvedDst = NULL;      /* symlink target of the current destination */
+static int g_forceTestOnly = 0;        /* t: never write, whatever the output name */
+static int g_overwriteCurrent = 0;     /* the prompt was answered yes for this file only */
+static unsigned long long g_decodedSoFar = 0;   /* bytes decoded by the previous frames of this file */
+static int g_quietExplicit = 0;        /* -q was given: the notices stay silent too */
+static unsigned long long g_verifyStdoutWritten = 0;
 static jmp_buf g_fileErrorJmp;          /* per-file recovery in multiple mode */
 static int g_catchFileErrors = 0;
 
+static long LZ5IO_getpid(void)
+{
+#if defined(_WIN32)
+    return (long)_getpid();
+#else
+    return (long)getpid();
+#endif
+}
+
+#if defined(_WIN32)
+static void LZ5IO_warnNoVT(void)
+{
+    static int warned = 0;
+    if (!warned) { warned = 1; DISPLAY("lz5: this console has no virtual terminal support: output is plain\n"); }
+}
+#endif
+
 static void LZ5IO_discardTempFile(void)
 {
+    if (g_pendingInput != NULL && g_pendingInput != stdin) {
+        fclose(g_pendingInput);
+    }
+    g_pendingInput = NULL;
+    if (g_pendingOutput != NULL && g_pendingOutput != stdout) {
+        if (g_pendingOutput == g_verifyStdoutFile) g_verifyStdoutFile = NULL;
+        fclose(g_pendingOutput);
+    }
+    g_pendingOutput = NULL;
     if (g_tempOutputFile != NULL) {
         /* Windows cannot remove an open file: close it first. */
         fclose(g_tempOutputFile);
         g_tempOutputFile = NULL;
     }
     if (g_tempFileName != NULL) {
-        remove(g_tempFileName);
-        free(g_tempFileName);
-        g_tempFileName = NULL;
+        char* const doomed = g_tempFileName;
+        g_tempFileName = NULL;   /* a signal handler must never see a freed pointer */
+        remove(doomed);
+        free(doomed);
     }
+    { char* const r = g_resolvedDst; g_resolvedDst = NULL; free(r); }
 }
 
 /* Remove the pending temporary before dying, then let the signal do its
@@ -205,19 +246,37 @@ static void LZ5IO_signalHandler(int sig)
     raise(sig);
 }
 
+#if defined(_WIN32)
+/* Ctrl+C, Ctrl+Break and closing the console window do not always reach
+ * signal(SIGINT): remove the pending temporary here too, then let Windows
+ * end the process the usual way. */
+static BOOL WINAPI LZ5IO_consoleCtrlHandler(DWORD type)
+{
+    (void)type;
+    if (g_tempFileName != NULL) DeleteFileA(g_tempFileName);
+    return FALSE;
+}
+#endif
+
 static void LZ5IO_installSignalHandlers(void)
 {
-#if defined(_WIN32)
-    static const int signals[] = { SIGINT, SIGTERM };
-#else
-    static const int signals[] = { SIGINT, SIGTERM, SIGHUP, SIGPIPE };
+    static const int signals[] = { SIGINT, SIGTERM
+#if !defined(_WIN32)
+        , SIGHUP, SIGPIPE
+#ifdef SIGXFSZ
+        , SIGXFSZ   /* file size limit (ulimit -f): leave no temporary behind */
 #endif
+#endif
+    };
     static int done = 0;
     size_t i;
     if (done) return;
     done = 1;
     for (i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)
         (void)signal(signals[i], LZ5IO_signalHandler);
+#if defined(_WIN32)
+    (void)SetConsoleCtrlHandler(LZ5IO_consoleCtrlHandler, TRUE);
+#endif
     (void)atexit(LZ5IO_discardTempFile);
 }
 
@@ -233,6 +292,7 @@ static int LZ5IO_streamIsTTY(FILE* f)
     return isatty(fileno(f));
 #endif
 }
+
 
 static int LZ5IO_colorEnabled(void)
 {
@@ -250,7 +310,7 @@ static int LZ5IO_colorEnabled(void)
         DWORD mode;
         if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return 0;
         if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-            && !SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return 0;
+            && !SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) { if (g_colorMode == 1) LZ5IO_warnNoVT(); return 0; }
     }
 #endif
     return 1;
@@ -259,12 +319,112 @@ static int LZ5IO_colorEnabled(void)
 static int LZ5IO_progressEnabled(void)
 {
     const char* term;
-    if (g_progressMode == 2) return 0;
+    if (g_progressMode == 2) return 0;      /* --progress=never */
+    if (g_quietExplicit) return 0;          /* -q always wins */
+    if (g_progressMode == 1) return 1;      /* --progress=always: also when stderr is redirected or the level is low */
     if (g_displayLevel <= 1) return 0;
-    if (g_progressMode == 1) return 1;
     term = getenv("TERM");
     if (term != NULL && !strcmp(term, "dumb")) return 0;
     return LZ5IO_streamIsTTY(stderr);
+}
+
+/* Progress. A line is written only when both limits are met: at least 100 ms
+ * since the previous one and at least 1% more of the total (when the total is
+ * known). On a terminal: a bar with percentage and ETA, or a spinner when the
+ * total is unknown. With stderr redirected: plain spaced lines, no control
+ * characters, at most one per second. Always stderr, never stdout. */
+static unsigned long long g_progressTotal = 0;   /* 0: unknown (stdin, pipe) */
+static unsigned long long g_progressStartMs = 0;
+static unsigned long long g_progressLastMs = 0;
+static unsigned g_progressLastPct = 0;
+static unsigned g_progressSpin = 0;
+static int g_progressShown = 0;               /* a progress line is on the terminal */
+static unsigned long long g_progressDone = 0;  /* input bytes consumed so far */
+
+static unsigned long long LZ5IO_nowMs(void)
+{
+#if defined(_WIN32)
+    return (unsigned long long)GetTickCount();
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000);
+    return (unsigned long long)clock() * 1000ULL / CLOCKS_PER_SEC;
+#else
+    return (unsigned long long)clock() * 1000ULL / CLOCKS_PER_SEC;
+#endif
+}
+
+static unsigned LZ5IO_progressPercent(unsigned long long done)
+{
+    if (g_progressTotal == 0) return 0;
+    if (done >= g_progressTotal) return 100;
+    return (unsigned)((double)done * 100.0 / (double)g_progressTotal);   /* 0..99 */
+}
+
+static void LZ5IO_formatEta(char* out, size_t size, double seconds)
+{
+    unsigned long s, m, h;
+    if (!(seconds >= 0.0) || seconds > 359999.0) { snprintf(out, size, "--:--"); return; }
+    s = (unsigned long)seconds; m = s / 60; s %= 60; h = m / 60; m %= 60;
+    if (h) snprintf(out, size, "%lu:%02lu:%02lu", h, m, s);
+    else snprintf(out, size, "%lu:%02lu", m, s);
+}
+
+static void LZ5IO_progressStart(unsigned long long total)
+{
+    g_progressTotal = total;
+    g_progressStartMs = LZ5IO_nowMs();
+    g_progressLastMs = g_progressStartMs;
+    g_progressLastPct = 0;
+    g_progressSpin = 0;
+    g_progressShown = 0;
+    g_progressDone = 0;
+}
+
+static void LZ5IO_progressTick(const char* what, unsigned long long done)
+{
+    unsigned long long const now = LZ5IO_nowMs();
+    int const tty = LZ5IO_streamIsTTY(stderr);
+    unsigned pct = 0;
+
+    if (!LZ5IO_progressEnabled()) return;
+    {   /* both limits, always: at least 100 ms since the last line and at least 1% more */
+        if (now - g_progressLastMs <= refreshRate) return;
+        if (g_progressTotal != 0) {
+            pct = LZ5IO_progressPercent(done);
+            if (pct < g_progressLastPct + 1) return;
+        }
+    }
+    g_progressLastMs = now;
+    if (g_progressTotal != 0) {
+        pct = LZ5IO_progressPercent(done);
+        g_progressLastPct = pct;
+    }
+
+    if (tty) {
+        if (g_progressTotal != 0) {
+            char bar[25];
+            char eta[32];   /* "99:59:59" at most, with room to spare for the compiler's range analysis */
+            int i;
+            int const filled = (int)((pct * 24) / 100);
+            double const elapsed = (double)(now - g_progressStartMs);
+            double const left = (done < g_progressTotal) ? (double)(g_progressTotal - done) : 0.0;
+            for (i = 0; i < 24; i++) bar[i] = (i < filled) ? '#' : ((i == filled && pct < 100) ? '>' : '-');
+            bar[24] = '\0';
+            LZ5IO_formatEta(eta, sizeof(eta), (done > 0) ? elapsed * left / (double)done / 1000.0 : -1.0);
+            fprintf(stderr, "\r%-11s [%s] %3u%%  %llu/%llu KB  ETA %s  ",
+                    what, bar, pct, done >> 10, g_progressTotal >> 10, eta);
+        } else {
+            fprintf(stderr, "\r%-11s %llu KB %c  ", what, done >> 10, "|/-\\"[g_progressSpin++ & 3]);
+        }
+    } else if (g_progressTotal != 0) {
+        fprintf(stderr, "%s %llu/%llu KB (%u%%)\n", what, done >> 10, g_progressTotal >> 10, pct);
+    } else {
+        fprintf(stderr, "%s %llu KB\n", what, done >> 10);
+    }
+    if (tty) g_progressShown = 1;
+    fflush(stderr);
 }
 
 static const char* LZ5IO_colorError(void)  { return (g_displayLevel >= 1 && LZ5IO_colorEnabled()) ? "\033[31m" : ""; }
@@ -279,6 +439,8 @@ int LZ5IO_setMaxMemory(unsigned long long bytes) { g_maxMemory = bytes; return 0
 int LZ5IO_setVerify(int enable) { g_verifyEnabled = (enable != 0); return g_verifyEnabled; }
 int LZ5IO_setVerifyStdout(int enable) { g_verifyStdout = (enable != 0); return g_verifyStdout; }
 int LZ5IO_setVerifyMax(unsigned long long bytes) { g_verifyMax = bytes; return 0; }
+int LZ5IO_setTestOnly(int enable) { g_forceTestOnly = (enable != 0); return g_forceTestOnly; }
+int LZ5IO_setQuietExplicit(int enable) { g_quietExplicit = (enable != 0); return g_quietExplicit; }
 int LZ5IO_setColorMode(int mode) { g_colorMode = mode; return mode; }
 int LZ5IO_setProgressMode(int mode) { g_progressMode = mode; return mode; }
 
@@ -301,16 +463,45 @@ static char* LZ5IO_joinDirPath(const char* dir, const char* path)
     return result;
 }
 
-static int LZ5IO_isTempName(const char* name)
+/* <dst>.lz5tmp.<pid>.XXXXXX ; *pidOut receives the pid (0 when unreadable) */
+static int LZ5IO_isTempName(const char* name, long* pidOut)
 {
-    const char* p = strstr(name, ".tmp.");
+    const char* p = strstr(name, ".lz5tmp.");
+    char* end = NULL;
+    long pid;
     size_t i;
+    if (pidOut != NULL) *pidOut = 0;
     if (p == NULL) return 0;
-    p += 5;
-    if (strlen(p) != 6) return 0;
+    p += 8;
+    pid = strtol(p, &end, 10);
+    if (end == p || *end != '.' || pid <= 0) return 0;
+    if (strlen(end + 1) != 6) return 0;
     for (i = 0; i < 6; i++)
-        if (!isalnum((unsigned char)p[i])) return 0;
+        if (!isalnum((unsigned char)end[1 + i])) return 0;
+    if (pidOut != NULL) *pidOut = pid;
     return 1;
+}
+
+static int LZ5IO_processIsAlive(long pid)
+{
+#if defined(_WIN32)
+    /* PROCESS_QUERY_INFORMATION, not the LIMITED variant: the latter does not
+     * exist on Windows XP. When the process cannot be queried at all, assume
+     * it is alive: keeping a temporary is harmless, deleting a live one is not. */
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, (DWORD)pid);
+    DWORD code = 0;
+    int alive;
+    /* No such process: dead. Anything else (access denied): assume it is alive,
+     * keeping a temporary is harmless, deleting a live one is not. */
+    if (h == NULL) return GetLastError() != ERROR_INVALID_PARAMETER;
+    alive = !GetExitCodeProcess(h, &code) || (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    if (pid <= 0) return 0;
+    if (kill((pid_t)pid, 0) == 0) return 1;
+    return errno == EPERM;   /* it exists, it is just not ours to signal */
+#endif
 }
 
 /* Remove stale temporaries of this project (regular files, older than 1 h). */
@@ -318,22 +509,24 @@ int LZ5IO_cleanTemps(const char* dir)
 {
     const char* directory = (dir != NULL) ? dir : ".";
     int removed = 0;
+    long pid = 0;
 #if defined(_WIN32)
     char pattern[4096];
     WIN32_FIND_DATAA fd;
     HANDLE h;
-    snprintf(pattern, sizeof(pattern), "%s\\*.tmp.*", directory);
+    snprintf(pattern, sizeof(pattern), "%s\\*.lz5tmp.*", directory);
     h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             char path[4096];
             struct _stat64 st;
-            if (!LZ5IO_isTempName(fd.cFileName)) continue;
+            if (!LZ5IO_isTempName(fd.cFileName, &pid)) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            snprintf(path, sizeof(path), "%s\\%s", directory, fd.cFileName);
+            if (snprintf(path, sizeof(path), "%s\\%s", directory, fd.cFileName) >= (int)sizeof(path)) continue;
             if (_stat64(path, &st) == 0
                 && ((st.st_mode & _S_IFMT) == _S_IFREG)
                 && (time(NULL) - st.st_mtime >= 3600)
+                && !LZ5IO_processIsAlive(pid)
                 && DeleteFileA(path)) removed++;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
@@ -345,10 +538,11 @@ int LZ5IO_cleanTemps(const char* dir)
     while ((entry = readdir(d)) != NULL) {
         char path[4096];
         struct stat st;
-        if (!LZ5IO_isTempName(entry->d_name)) continue;
-        snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
+        if (!LZ5IO_isTempName(entry->d_name, &pid)) continue;
+        if (snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name) >= (int)sizeof(path)) continue;
         if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         if (time(NULL) - st.st_mtime < 3600) continue;
+        if (LZ5IO_processIsAlive(pid)) continue;   /* a run that is still going */
         if (remove(path) == 0) removed++;
     }
     closedir(d);
@@ -366,7 +560,7 @@ int LZ5IO_cleanTemps(const char* dir)
 {                                                                         \
     DEBUGOUTPUT("Error defined at %s, line %i : \n", __FILE__, __LINE__); \
     DISPLAY("%s", LZ5IO_colorError());                                    \
-    DISPLAYLEVEL(1, "Error %i : ", error);                                \
+    DISPLAYLEVEL(1, "lz5: Error %i : ", error);                                \
     DISPLAYLEVEL(1, __VA_ARGS__);                                         \
     DISPLAYLEVEL(1, "\n");                                                \
     DISPLAY("%s", LZ5IO_colorReset());                                    \
@@ -449,13 +643,6 @@ int LZ5IO_setContentSize(int enable)
     return g_contentSizeFlag;
 }
 
-static unsigned LZ5IO_GetMilliSpan(clock_t nPrevious)
-{
-    clock_t nCurrent = clock();
-    unsigned nSpan = (unsigned)(((nCurrent - nPrevious) * 1000) / CLOCKS_PER_SEC);
-    return nSpan;
-}
-
 static unsigned long long LZ5IO_GetFileSize(const char* infilename)
 {
     int r;
@@ -524,7 +711,27 @@ static void LZ5IO_printJsonString(const char* s)
         else if (c == '\r') printf("\\r");
         else if (c == '\t') printf("\\t");
         else if (c < 0x20) printf("\\u%04x", (unsigned)c);
-        else putchar(c);
+        else if (c < 0x80) putchar(c);
+        else {   /* keep the output valid UTF-8 (RFC 3629): anything else becomes U+FFFD */
+            size_t need = 0, k;
+            unsigned char lo = 0x80, hi = 0xBF;   /* what the first continuation byte may be */
+            int ok = 1;
+            if (c >= 0xC2 && c <= 0xDF) need = 1;
+            else if (c == 0xE0) { need = 2; lo = 0xA0; }                      /* no overlong forms */
+            else if (c == 0xED) { need = 2; hi = 0x9F; }                      /* no surrogates */
+            else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) need = 2;
+            else if (c == 0xF0) { need = 3; lo = 0x90; }
+            else if (c >= 0xF1 && c <= 0xF3) need = 3;
+            else if (c == 0xF4) { need = 3; hi = 0x8F; }                      /* nothing above U+10FFFF */
+            else ok = 0;
+            if (ok) {
+                unsigned char const c1 = (unsigned char)s[1];
+                if (c1 < lo || c1 > hi) ok = 0;
+                for (k = 2; ok && k <= need; k++) if (((unsigned char)s[k] & 0xC0) != 0x80) ok = 0;
+            }
+            if (ok) { for (k = 0; k <= need; k++) putchar((unsigned char)s[k]); s += need; }
+            else printf("\\ufffd");
+        }
     }
     putchar('"');
 }
@@ -564,25 +771,33 @@ static int LZ5IO_readFrameHeader(FILE* f, LZ5IO_frameInfo_t* fi, unsigned long l
     }
     if (magic != LZ5IO_MAGICNUMBER) return 2;
 
-    if (fread(buffer, 1, 2, f) != 2) return -1;
+    if (fread(buffer + 4, 1, 2, f) != 2) return -1;
     *consumed += 2;
-    flg = buffer[0];
-    bd = buffer[1];
+    flg = buffer[4];
+    bd = buffer[5];
     if ((flg & 0x03) || (bd & 0x8F)) return -1;   /* reserved bits set */
     fi->version = (flg >> 6) & 3;
+    if (fi->version != 1) return -1;   /* spec: only 01 can be decoded */
     fi->blockIndep = (flg >> 5) & 1;
     fi->blockChecksum = (flg >> 4) & 1;
+    if (fi->blockChecksum) return -1;   /* the decoder does not support block checksums: list/info must not call the frame valid */
     fi->contentChecksum = (flg >> 2) & 1;
     fi->blockSizeID = (bd >> 4) & 7;
     if (fi->blockSizeID < 1 || fi->blockSizeID > 7) return -1;
-    if (flg & 0x08) {   /* content size present */
-        if (fread(buffer, 1, 8, f) != 8) return -1;
-        *consumed += 8;
-        fi->hasContentSize = 1;
-        fi->contentSize = LZ5IO_readLE64v(buffer);
+    {
+        size_t hdrLen = 6;   /* magic + FLG + BD, without the checksum byte */
+        if (flg & 0x08) {   /* content size present */
+            if (fread(buffer + 6, 1, 8, f) != 8) return -1;
+            *consumed += 8;
+            fi->hasContentSize = 1;
+            fi->contentSize = LZ5IO_readLE64v(buffer + 6);
+            hdrLen += 8;
+        }
+        if (fread(buffer + hdrLen, 1, 1, f) != 1) return -1;   /* header checksum */
+        *consumed += 1;
+        /* the decoder rejects a wrong header checksum: list/info must not call the frame valid */
+        if ((unsigned char)(XXH32(buffer + 4, hdrLen - 4, 0) >> 8) != buffer[hdrLen]) return -1;
     }
-    if (fread(buffer, 1, 1, f) != 1) return -1;   /* header checksum */
-    *consumed += 1;
     return 1;
 }
 
@@ -602,25 +817,6 @@ static int LZ5IO_scanFrameBlocks(FILE* f, const LZ5IO_frameInfo_t* fi, unsigned 
     return 0;
 }
 
-static void LZ5IO_checkDecodeLimits(const char* fileName)
-{
-    FILE* f;
-    LZ5IO_frameInfo_t fi;
-    unsigned long long consumed = 0;
-    int r;
-
-    if (g_maxMemory == 0 && g_maxOutput == 0) return;
-    f = fopen(fileName, "rb");
-    if (f == NULL) return;   /* the decoder reports the open failure */
-    r = LZ5IO_readFrameHeader(f, &fi, &consumed);
-    fclose(f);
-    if (r != 1 || fi.isSkippable) return;
-    if (g_maxMemory != 0 && LZ5IO_getBlockSizeBytes(fi.blockSizeID) > g_maxMemory)
-        EXM_THROW(1, "Frame block size exceeds --max-memory");
-    if (g_maxOutput != 0 && fi.hasContentSize && fi.contentSize > g_maxOutput)
-        EXM_THROW(1, "Frame content size exceeds --max-output");
-}
-
 int LZ5IO_listFileName(const char* fileName, int json)
 {
     FILE* f = fopen(fileName, "rb");
@@ -629,28 +825,34 @@ int LZ5IO_listFileName(const char* fileName, int json)
     int status = 0;
 
     if (f == NULL) {
-        DISPLAYLEVEL(1, "Cannot open %s\n", fileName);
+        DISPLAYLEVEL(1, "lz5: cannot open %s\n", fileName);
         return 1;
     }
     for (;;) {
         LZ5IO_frameInfo_t fi;
         unsigned long long const start = consumed;
         int const r = LZ5IO_readFrameHeader(f, &fi, &consumed);
-        if (r == 0) break;
+        if (r == 0) {
+            if (ferror(f)) {   /* a directory, for one: fread() fails at once */
+                DISPLAYLEVEL(1, "lz5: %s: cannot read\n", fileName);
+                status = 1;
+            }
+            break;
+        }
         if (r == 2) {
-            DISPLAYLEVEL(1, "%s: not an LZ5 stream\n", fileName);
+            DISPLAYLEVEL(1, "lz5: %s: not an LZ5 stream\n", fileName);
             status = 1;
             break;
         }
         if (r < 0) {
-            DISPLAYLEVEL(1, "%s: truncated or invalid LZ5 frame\n", fileName);
+            DISPLAYLEVEL(1, "lz5: %s: truncated, invalid or unsupported LZ5 frame\n", fileName);
             status = 1;
             break;
         }
         frame++;
         if (fi.isSkippable) {
             if (LZ5IO_skipBytes(f, fi.contentSize, &consumed)) {
-                DISPLAYLEVEL(1, "%s: truncated skippable frame\n", fileName);
+                DISPLAYLEVEL(1, "lz5: %s: truncated skippable frame\n", fileName);
                 status = 1;
                 break;
             }
@@ -663,7 +865,7 @@ int LZ5IO_listFileName(const char* fileName, int json)
             continue;
         }
         if (LZ5IO_scanFrameBlocks(f, &fi, &consumed)) {
-            DISPLAYLEVEL(1, "%s: truncated block in frame %d\n", fileName, frame);
+            DISPLAYLEVEL(1, "lz5: %s: truncated block in frame %d\n", fileName, frame);
             status = 1;
             break;
         }
@@ -688,7 +890,22 @@ int LZ5IO_listFileName(const char* fileName, int json)
         }
     }
     fclose(f);
+    if (fflush(stdout) != 0 || ferror(stdout)) { DISPLAYLEVEL(1, "lz5: write error on standard output\n"); status = 1; }
     return status;
+}
+
+/* What the frame decoder allocates for this frame: input block + output buffer
+ * (+ 2 x 64 KB dictionary when blocks are linked). --max-memory compares the
+ * declared block size, not this total. */
+static unsigned long long LZ5IO_decodeMemory(unsigned blockSizeID, int blockIndep)
+{
+    return 2 * LZ5IO_getBlockSizeBytes(blockSizeID) + (blockIndep ? 0 : 128 KB);
+}
+
+static int LZ5IO_stdoutResult(int rc)
+{
+    if (fflush(stdout) != 0 || ferror(stdout)) { DISPLAYLEVEL(1, "lz5: write error on standard output\n"); return 1; }
+    return rc;
 }
 
 int LZ5IO_infoFileName(const char* fileName, int json)
@@ -699,11 +916,17 @@ int LZ5IO_infoFileName(const char* fileName, int json)
     int r;
 
     if (f == NULL) {
-        DISPLAYLEVEL(1, "Cannot open %s\n", fileName);
+        DISPLAYLEVEL(1, "lz5: cannot open %s\n", fileName);
         return 1;
     }
     r = LZ5IO_readFrameHeader(f, &fi, &consumed);
-    fclose(f);
+    {   int const readError = ferror(f);
+        fclose(f);
+        if (readError) {   /* a directory, for one: fread() fails at once */
+            DISPLAYLEVEL(1, "lz5: %s: cannot read\n", fileName);
+            return 1;
+        }
+    }
     if (r == 0 || r == 2) {
         if (json) {
             printf("{\"file\":"); LZ5IO_printJsonString(fileName);
@@ -711,10 +934,10 @@ int LZ5IO_infoFileName(const char* fileName, int json)
         } else {
             printf("%s: not an LZ5 stream\n", fileName);
         }
-        return 0;
+        return LZ5IO_stdoutResult(0);
     }
     if (r < 0) {
-        DISPLAYLEVEL(1, "%s: truncated or invalid LZ5 frame header\n", fileName);
+        DISPLAYLEVEL(1, "lz5: %s: truncated, invalid or unsupported LZ5 frame header\n", fileName);
         return 1;
     }
     if (fi.isSkippable) {
@@ -724,7 +947,7 @@ int LZ5IO_infoFileName(const char* fileName, int json)
         } else {
             printf("%s: LZ5 skippable frame, %llu bytes\n", fileName, fi.contentSize);
         }
-        return 0;
+        return LZ5IO_stdoutResult(0);
     }
     if (json) {
         printf("{\"file\":"); LZ5IO_printJsonString(fileName);
@@ -734,8 +957,9 @@ int LZ5IO_infoFileName(const char* fileName, int json)
                fi.blockIndep ? "true" : "false",
                fi.blockChecksum ? "true" : "false",
                fi.contentChecksum ? "true" : "false");
-        if (fi.hasContentSize) printf("%llu}\n", fi.contentSize);
-        else printf("null}\n");
+        if (fi.hasContentSize) printf("%llu", fi.contentSize);
+        else printf("null");
+        printf(",\"decode_memory\":%llu}\n", LZ5IO_decodeMemory(fi.blockSizeID, fi.blockIndep));
     } else {
         printf("%s: LZ5 frame, version %u, block size %u (%llu KB), %s blocks, "
                "block checksum %s, content checksum %s, content size ",
@@ -744,10 +968,11 @@ int LZ5IO_infoFileName(const char* fileName, int json)
                fi.blockIndep ? "independent" : "linked",
                fi.blockChecksum ? "on" : "off",
                fi.contentChecksum ? "xxh32" : "none");
-        if (fi.hasContentSize) printf("%llu\n", fi.contentSize);
-        else printf("unknown\n");
+        if (fi.hasContentSize) printf("%llu", fi.contentSize);
+        else printf("unknown");
+        printf(", decode memory about %llu KB\n", LZ5IO_decodeMemory(fi.blockSizeID, fi.blockIndep) >> 10);
     }
-    return 0;
+    return LZ5IO_stdoutResult(0);
 }
 
 int LZ5IO_selftest(void)
@@ -983,18 +1208,51 @@ static void LZ5IO_syncDir(const char* fileName)
  * It lives in the same directory, so the final rename is atomic. */
 static FILE* LZ5IO_openTempFile(const char* dstName)
 {
-    static const char suffix[] = ".tmp.XXXXXX";
+    /* <dst>.lz5tmp.<pid>.XXXXXX : the marker keeps --clean-temps away from other
+     * programs' temporaries, the pid lets it skip a run that is still alive. */
+    char suffix[40];
     size_t const dstLen = strlen(dstName);
-    char* tempName = (char*)malloc(dstLen + sizeof(suffix));
+    int const suffixLen = snprintf(suffix, sizeof(suffix), ".lz5tmp.%ld.XXXXXX", LZ5IO_getpid());
+    char* tempName;
+    size_t nameLen;
     FILE* f = NULL;
-    if (tempName == NULL) return NULL;
-    memcpy(tempName, dstName, dstLen);
-    memcpy(tempName + dstLen, suffix, sizeof(suffix));
+    if (suffixLen < 0 || (size_t)suffixLen >= sizeof(suffix)) return NULL;
+    if (dstLen + (size_t)suffixLen <= 250) {
+        nameLen = dstLen + (size_t)suffixLen;
+        tempName = (char*)malloc(nameLen + 1);
+        if (tempName == NULL) return NULL;
+        memcpy(tempName, dstName, dstLen);
+        memcpy(tempName + dstLen, suffix, (size_t)suffixLen + 1);
+    } else {
+        /* the name would not fit in a file name (255 bytes, or MAX_PATH on
+         * Windows): keep the directory, drop the base name: .lz5tmp.<pid>.XXXXXX */
+        const char* sep = NULL;
+        const char* p;
+        size_t dirLen;
+        for (p = dstName; *p; p++) if (*p == '/' || *p == '\\') sep = p;
+        dirLen = (sep != NULL) ? (size_t)(sep - dstName) + 1 : 0;
+        nameLen = dirLen + 1 + (size_t)suffixLen;
+        tempName = (char*)malloc(nameLen + 1);
+        if (tempName == NULL) return NULL;
+        memcpy(tempName, dstName, dirLen);
+        tempName[dirLen] = '.';
+        memcpy(tempName + dirLen + 1, suffix, (size_t)suffixLen + 1);
+    }
     LZ5IO_installSignalHandlers();
     g_tempFileName = tempName;   /* registered before creation: a signal cannot leak it */
 #if defined(_WIN32)
-    if (_mktemp_s(tempName, dstLen + sizeof(suffix)) == 0) {
-        f = fopen(tempName, "wb");
+    if (_mktemp_s(tempName, nameLen + 1) == 0) {
+        /* Create it exclusively (never follow or truncate a name someone else
+         * planted) and share delete access, so that Ctrl+C can remove it while
+         * it is still open: the CRT's _sopen_s() does not share deletion. */
+        HANDLE const h = CreateFileA(tempName, GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            int const fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_BINARY);
+            if (fd >= 0) f = _fdopen(fd, "wb");
+            if (f == NULL) { if (fd >= 0) _close(fd); else CloseHandle(h); }
+        }
     }
 #else
     {
@@ -1017,8 +1275,57 @@ static FILE* LZ5IO_openTempFile(const char* dstName)
 }
 
 
+/* Open a file for reading, sharing deletion on Windows: the temporary must
+ * stay removable while it is being verified (Ctrl+C, Ctrl+Break, closing the
+ * console window). The CRT's fopen() does not share deletion, so a signal
+ * that arrives during the verification used to leave the temporary behind. */
+static FILE* LZ5IO_openForVerify(const char* name)
+{
+#if defined(_WIN32)
+    HANDLE const h = CreateFileA(name, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    int fd;
+    FILE* f;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(h); return NULL; }
+    f = _fdopen(fd, "rb");
+    if (f == NULL) _close(fd);
+    return f;
+#else
+    return fopen(name, "rb");
+#endif
+}
+
 /* Close an output stream. For file outputs the data went to a temporary,
  * which is flushed, synced and renamed into place only if success is set. */
+#if !defined(_WIN32)
+/* rename() that fails with EEXIST instead of replacing the destination:
+ * 0 on success, EEXIST when the name is taken, another errno on failure. */
+static int LZ5IO_renameNoReplace(const char* from, const char* to)
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    if (errno == EEXIST) return EEXIST;
+    if (errno != EINVAL && errno != ENOSYS) return errno;   /* otherwise the filesystem has no such call */
+#elif defined(__APPLE__)
+    if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST) return EEXIST;
+    if (errno != ENOTSUP && errno != ENOSYS) return errno;
+#endif
+    {   /* last resort, on a filesystem with neither hard links nor a no-replace
+         * rename: look first. A file created between the look and the rename
+         * can still be replaced; that is the best such a filesystem allows. */
+        struct stat st;
+        if (lstat(to, &st) == 0) return EEXIST;
+        if (errno != ENOENT) return errno;
+        if (rename(from, to) != 0) return errno;
+        return 0;
+    }
+}
+#endif
+
 static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
 {
     int err;
@@ -1043,12 +1350,18 @@ static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
                 rewind(f);
                 while ((n = fread(buffer, 1, sizeof(buffer), f)) != 0)
                     if (fwrite(buffer, 1, n, stdout) != n) { ok = 0; break; }
+                if (ok && (fflush(stdout) != 0 || ferror(stdout))) ok = 0;
             }
             g_verifyStdoutFile = NULL;
+            if (g_pendingOutput == f) g_pendingOutput = NULL;
             fclose(f);
-            return (ok == 1) ? 0 : ok;   /* 2: exceeds --verify-max */
+            return (ok == 1) ? 0 : ((ok == 2) ? 2 : 1);   /* 2: exceeds --verify-max; anything else: error */
         }
-        return fclose(f);   /* stdout or nul device */
+        {
+            int const rc = fclose(f);   /* stdout or direct device/FIFO */
+            if (g_pendingOutput == f) g_pendingOutput = NULL;
+            return rc;
+        }
     }
 
     if (success) {
@@ -1065,14 +1378,14 @@ static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
 
     /* Verify the temporary against the source before publishing it. */
     if (success && g_verifyEnabled && g_verifySource != NULL) {
-        FILE* verifyFile = fopen(g_tempFileName, "rb");
+        FILE* verifyFile = LZ5IO_openForVerify(g_tempFileName);
         if (verifyFile == NULL) {
             success = 0;
         } else {
             int const verifyResult = LZ5IO_verifyAgainstSource(verifyFile, g_verifySource);
             fclose(verifyFile);
             if (verifyResult != 0) {
-                DISPLAYLEVEL(1, "Verification failed: decoded output differs from %s\n", g_verifySource);
+                DISPLAYLEVEL(1, "lz5: verification failed: decoded output differs from %s\n", g_verifySource);
                 success = 0;
             }
         }
@@ -1082,20 +1395,45 @@ static int LZ5IO_closeOutput(FILE* f, const char* dstName, int success)
         LZ5IO_discardTempFile();
         return 1;
     }
+    {
+        const char* const finalName = (g_resolvedDst != NULL) ? g_resolvedDst : dstName;
 #if defined(_WIN32)
-    if (!MoveFileExA(g_tempFileName, dstName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        LZ5IO_discardTempFile();
-        return 1;
-    }
+        /* without -f the final name must not exist yet: no REPLACE_EXISTING */
+        DWORD const flags = ((g_overwrite || g_overwriteCurrent) ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH;
+        if (!MoveFileExA(g_tempFileName, finalName, flags)) {
+            DWORD const err = GetLastError();
+            if (!(g_overwrite || g_overwriteCurrent)
+                && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
+                DISPLAYLEVEL(1, "lz5: %s already exists\n", finalName);
+                LZ5IO_discardTempFile();
+                return 11;
+            }
+            LZ5IO_discardTempFile();
+            return 1;
+        }
 #else
-    if (rename(g_tempFileName, dstName) != 0) {
-        LZ5IO_discardTempFile();
-        return 1;
-    }
-    if (!g_noSync) LZ5IO_syncDir(dstName);
+        {   /* keep the mode of the file being replaced (the temporary is 0666 & ~umask) */
+            struct stat st;
+            if (stat(finalName, &st) == 0 && S_ISREG(st.st_mode)) (void)chmod(g_tempFileName, st.st_mode & 07777);
+        }
+        if (g_overwrite || g_overwriteCurrent) {
+            if (rename(g_tempFileName, finalName) != 0) { LZ5IO_discardTempFile(); return 1; }
+        } else if (link(g_tempFileName, finalName) == 0) {
+            (void)remove(g_tempFileName);   /* no-replace: link() would have failed with EEXIST */
+        } else {   /* no hard links on this filesystem: a rename that refuses an existing name */
+            int const r = LZ5IO_renameNoReplace(g_tempFileName, finalName);
+            if (r == EEXIST) {
+                DISPLAYLEVEL(1, "lz5: %s already exists\n", finalName);
+                LZ5IO_discardTempFile();
+                return 11;
+            }
+            if (r != 0) { LZ5IO_discardTempFile(); return 1; }
+        }
+        if (!g_noSync) LZ5IO_syncDir(finalName);
 #endif
-    free(g_tempFileName);
-    g_tempFileName = NULL;
+        { char* const done = g_tempFileName; g_tempFileName = NULL; free(done); }
+        { char* const r = g_resolvedDst; g_resolvedDst = NULL; free(r); }
+    }
     return 0;
 }
 
@@ -1112,9 +1450,49 @@ static int LZ5IO_isDirectory(const char* fileName)
 }
 
 
+#if defined(_WIN32)
+/* a reparse point whose target does not exist: GetFileAttributesA() fails on it */
+static int LZ5IO_isDanglingLink(const char* fileName)
+{
+    HANDLE const h = CreateFileA(fileName, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    CloseHandle(h);
+    return 1;
+}
+#endif
+
+#if !defined(_WIN32)
+/* Where a symlink points, whether or not the target exists yet (realpath()
+ * alone fails on a dangling link). NULL when the path is not a link. */
+static char* LZ5IO_linkTarget(const char* linkPath)
+{
+    char* const real = realpath(linkPath, NULL);
+    char buf[4096];
+    ssize_t n;
+    const char* prefix = "./";
+    size_t prefixLen = 2;
+    char* out;
+    if (real != NULL) return real;
+    n = readlink(linkPath, buf, sizeof(buf) - 1);
+    if (n <= 0) return NULL;
+    buf[n] = '\0';
+    if (buf[0] == '/') return strdup(buf);
+    {   const char* const slash = strrchr(linkPath, '/');
+        if (slash != NULL) { prefix = linkPath; prefixLen = (size_t)(slash - linkPath) + 1; }
+    }
+    out = (char*)malloc(prefixLen + (size_t)n + 1);
+    if (out == NULL) return NULL;
+    memcpy(out, prefix, prefixLen);
+    memcpy(out + prefixLen, buf, (size_t)n + 1);
+    return out;
+}
+#endif
+
 static int LZ5IO_getFiles(const char* input_filename, const char* output_filename, FILE** pfinput, FILE** pfoutput)
 {
 
+    g_overwriteCurrent = 0;
     if (!strcmp (input_filename, stdinmark))
     {
         DISPLAYLEVEL(4,"Using stdin for input\n");
@@ -1130,9 +1508,10 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
 
     if ( *pfinput==0 )
     {
-        DISPLAYLEVEL(1, "Unable to access file for processing: %s\n", input_filename);
+        DISPLAYLEVEL(1, "lz5: %s: unable to access file for processing\n", input_filename);
         return 1;
     }
+    if (*pfinput != stdin) g_pendingInput = *pfinput;
 
     if (!strcmp (output_filename, stdoutmark))
     {
@@ -1141,6 +1520,7 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
             *pfoutput = tmpfile();   /* buffer to verify before emitting */
             if (*pfoutput != NULL) {
                 g_verifyStdoutFile = *pfoutput;
+                g_verifyStdoutWritten = 0;
                 SET_BINARY_MODE(*pfoutput);
             }
             SET_BINARY_MODE(stdout); /* the verified copy is emitted later */
@@ -1174,7 +1554,7 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
             if (!g_overwrite)
             {
                 int ch;
-                DISPLAYLEVEL(2, "Warning : %s already exists\n", output_filename);
+                DISPLAYLEVEL(2, "lz5: %s already exists\n", output_filename);
                 if ((g_displayLevel <= 1) || (*pfinput == stdin) || !LZ5IO_stdinIsTTY())
                     EXM_THROW(11, "Operation aborted : %s already exists", output_filename);   /* No interaction possible */
                 DISPLAYLEVEL(2, "Overwrite ? (y/N) : ");
@@ -1182,16 +1562,44 @@ static int LZ5IO_getFiles(const char* input_filename, const char* output_filenam
                 if ((ch != 'Y') && (ch != 'y'))
                     EXM_THROW(12, "No. Operation aborted : %s already exists", output_filename);
                 while (ch != '\n' && ch != EOF) ch = getchar();   /* flush the rest of the line */
+                g_overwriteCurrent = 1;   /* this file only: the next ones still ask */
             }
         }
-        if (LZ5IO_fileExists(output_filename)
-              && (!LZ5IO_isRegularFile(output_filename) || LZ5IO_isSymlink(output_filename)))
-            *pfoutput = fopen( output_filename, "wb" );   /* device, FIFO or symlink: write directly */
-        else
-            *pfoutput = LZ5IO_openTempFile(output_filename);
+        {
+            const char* dstForTemp = output_filename;
+#if !defined(_WIN32)
+            /* A symlink to a regular file (or a dangling one): write atomically next
+             * to the target and rename over it, so the link stays valid and a
+             * failure keeps what the target had. */
+            if (LZ5IO_isSymlink(output_filename)) {
+                char* const real = LZ5IO_linkTarget(output_filename);
+                if (real != NULL && (LZ5IO_isRegularFile(real) || !LZ5IO_fileExists(real))) {
+                    free(g_resolvedDst);
+                    g_resolvedDst = real;
+                    dstForTemp = g_resolvedDst;
+                } else {
+                    free(real);
+                }
+            }
+#endif
+            int const direct = LZ5IO_fileExists(output_filename)
+                  && (!LZ5IO_isRegularFile(output_filename)
+                      || (LZ5IO_isSymlink(output_filename) && g_resolvedDst == NULL));
+#if defined(_WIN32)
+            /* a symlink whose target does not exist yet: write through it */
+            int const dangling = !LZ5IO_fileExists(output_filename) && LZ5IO_isDanglingLink(output_filename);
+#else
+            int const dangling = 0;   /* LZ5IO_linkTarget() resolved it above */
+#endif
+            if (direct || dangling)
+                *pfoutput = fopen( output_filename, "wb" );   /* device, FIFO or symlink: write directly */
+            else
+                *pfoutput = LZ5IO_openTempFile(dstForTemp);
+        }
     }
 
     if (*pfoutput==0) EXM_THROW(13, "Pb opening %s", output_filename);
+    if (*pfoutput != stdout && *pfoutput != g_tempOutputFile) g_pendingOutput = *pfoutput;
 
     return 0;
 }
@@ -1260,6 +1668,14 @@ static void LZ5IO_freeCResources(cRess_t ress)
  * result : 0 : compression completed correctly
  *          1 : missing or pb opening srcFileName
  */
+/* --verify with --stdout buffers the output: stop as soon as it passes --verify-max,
+ * instead of filling the temporary first and measuring it afterwards. */
+static void LZ5IO_accountVerifyStdout(FILE* f, size_t n)
+{
+    if (f == g_verifyStdoutFile && (g_verifyStdoutWritten += n) > g_verifyMax)
+        EXM_THROW(2, "Compressed output exceeds --verify-max");
+}
+
 static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName, const char* dstFileName, int compressionLevel)
 {
     unsigned long long filesize = 0;
@@ -1285,18 +1701,28 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
 
     /* Verification needs the original; stdin cannot be read twice. */
     g_verifySource = strcmp(srcFileName, stdinmark) ? srcFileName : NULL;
-    if (g_verifySource == NULL && g_verifyEnabled && g_displayLevel >= 2 && !g_verifyNotified) {
-        DISPLAY("Verification skipped: the input is not a seekable file\n");
+    if (g_verifySource != NULL && g_verifyEnabled && !LZ5IO_isRegularFile(g_verifySource)) {
+        /* a FIFO or a device cannot be read twice: verifying would block forever */
+        if (g_verifyStdout) EXM_THROW(1, "--verify with --stdout requires a regular file input");
+        g_verifySource = NULL;
+        if (!g_quietExplicit && !g_verifyNotified) {
+            DISPLAY("lz5: verification skipped: the input is not a regular file\n");
+            g_verifyNotified = 1;
+        }
+    }
+    if (g_verifySource == NULL && g_verifyEnabled && !g_quietExplicit && !g_verifyNotified) {
+        DISPLAY("lz5: verification skipped: the input is not a seekable file\n");
         g_verifyNotified = 1;
     }
     if (g_verifyEnabled && !g_verifyStdout && !strcmp(dstFileName, stdoutmark)
-        && g_displayLevel >= 2 && !g_verifyNotified) {
-        DISPLAY("Verification skipped: the output is stdout (use --verify to buffer)\n");
+        && !g_quietExplicit && !g_verifyNotified) {
+        DISPLAY("lz5: verification skipped: the output is stdout (use --verify to buffer)\n");
         g_verifyNotified = 1;
     }
 
     /* File check */
     if (LZ5IO_getFiles(srcFileName, dstFileName, &srcFile, &dstFile)) return 1;
+    LZ5IO_progressStart(LZ5IO_GetFileSize(srcFileName));   /* 0 when the size is unknown */
 
     /* Set compression parameters */
     prefs.autoFlush = 1;
@@ -1309,7 +1735,7 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
       unsigned long long fileSize = LZ5IO_GetFileSize(srcFileName);
       prefs.frameInfo.contentSize = fileSize;   /* == 0 if input == stdin */
       if (fileSize==0)
-          DISPLAYLEVEL(3, "Warning : cannot determine uncompressed frame content size \n");
+          DISPLAYLEVEL(3, "lz5: warning: cannot determine uncompressed frame content size\n");
     }
 
     /* read first block */
@@ -1323,12 +1749,12 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
         size_t cSize = LZ5F_compressFrame(dstBuffer, dstBufferSize, srcBuffer, readSize, &prefs);
         if (LZ5F_isError(cSize)) EXM_THROW(34, "Compression failed : %s", LZ5F_getErrorName(cSize));
         compressedfilesize += cSize;
-        DISPLAYUPDATE(2, "\rRead : %u MB   ==> %.2f%%   ",
-                      (unsigned)(filesize>>20), 100.0*(double)compressedfilesize/(double)(filesize+!filesize));   /* avoid division by zero */
+        LZ5IO_progressTick("compress", filesize);
 
         /* Write Block */
         sizeCheck = fwrite(dstBuffer, 1, cSize, dstFile);
         if (sizeCheck!=cSize) EXM_THROW(35, "Write error : cannot write compressed block");
+        LZ5IO_accountVerifyStdout(dstFile, sizeCheck);
     }
 
     else
@@ -1340,6 +1766,7 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
         if (LZ5F_isError(headerSize)) EXM_THROW(32, "File header generation failed : %s", LZ5F_getErrorName(headerSize));
         sizeCheck = fwrite(dstBuffer, 1, headerSize, dstFile);
         if (sizeCheck!=headerSize) EXM_THROW(33, "Write error : cannot write header");
+        LZ5IO_accountVerifyStdout(dstFile, sizeCheck);
         compressedfilesize += headerSize;
 
         /* Main Loop */
@@ -1351,11 +1778,12 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
             outSize = LZ5F_compressUpdate(ctx, dstBuffer, dstBufferSize, srcBuffer, readSize, NULL);
             if (LZ5F_isError(outSize)) EXM_THROW(34, "Compression failed : %s", LZ5F_getErrorName(outSize));
             compressedfilesize += outSize;
-            DISPLAYUPDATE(2, "\rRead : %u MB   ==> %.2f%%   ", (unsigned)(filesize>>20), 100.0*(double)compressedfilesize/(double)filesize);
+            LZ5IO_progressTick("compress", filesize);
 
             /* Write Block */
             sizeCheck = fwrite(dstBuffer, 1, outSize, dstFile);
             if (sizeCheck!=outSize) EXM_THROW(35, "Write error : cannot write compressed block");
+            LZ5IO_accountVerifyStdout(dstFile, sizeCheck);
 
             /* Read next block */
             readSize  = fread(srcBuffer, (size_t)1, (size_t)blockSize, srcFile);
@@ -1368,22 +1796,26 @@ static int LZ5IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
 
         sizeCheck = fwrite(dstBuffer, 1, headerSize, dstFile);
         if (sizeCheck!=headerSize) EXM_THROW(37, "Write error : cannot write end of stream");
+        LZ5IO_accountVerifyStdout(dstFile, sizeCheck);
         compressedfilesize += headerSize;
     }
 
     /* Release files (output is flushed, synced and renamed into place) */
     fclose (srcFile);
+    g_pendingInput = NULL;
     {
         int const finish = LZ5IO_closeOutput(dstFile, dstFileName, 1);
         if (finish == 2)
             EXM_THROW(2, "Compressed output exceeds --verify-max");
+        if (finish == 11)
+            EXM_THROW(11, "Operation aborted : %s already exists", dstFileName);
         if (finish != 0)
             EXM_THROW(35, "Write error : cannot finalize %s", dstFileName);
     }
     g_verifySource = NULL;
 
     /* Final Status */
-    DISPLAYLEVEL(2, "\r%79s\r", "");
+    if (g_progressShown) DISPLAY("\r%79s\r", "");
     if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorResult());
     DISPLAYLEVEL(2, "Compressed %llu bytes into %llu bytes ==> %.2f%%\n",
         filesize, compressedfilesize, 100.0*(double)compressedfilesize/(double)(filesize + !filesize));   /* avoid division by zero */
@@ -1455,10 +1887,11 @@ int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize,
             g_catchFileErrors = 0;
             missed_files++;
             (void)LZ5F_freeCompressionContext(ress.ctx);
+            ress.ctx = NULL;   /* never free it twice when the new one cannot be created */
             if (LZ5F_isError(LZ5F_createCompressionContext(&ress.ctx, LZ5F_VERSION))) {
                 LZ5IO_freeCResources(ress);
                 free(dstFileName);
-                return missed_files;
+                return 1;
             }
         }
     }
@@ -1467,7 +1900,7 @@ int LZ5IO_compressMultipleFilenames(const char** inFileNamesTable, int ifntSize,
     LZ5IO_freeCResources(ress);
     free(dstFileName);
 
-    return missed_files;
+    return missed_files ? 1 : 0;
 }
 
 
@@ -1692,6 +2125,9 @@ static int LZ5IO_verifyAgainstSource(FILE* fcmp, const char* srcName)
 }
 
 
+static void LZ5IO_scanReset(void);
+static void LZ5IO_scanFeed(const void* data, size_t size);
+
 static unsigned long long LZ5IO_decompressLZ5F(dRess_t ress, FILE* srcFile, FILE* dstFile)
 {
     unsigned long long filesize = 0;
@@ -1719,6 +2155,8 @@ static unsigned long long LZ5IO_decompressLZ5F(dRess_t ress, FILE* srcFile, FILE
         readSize = fread(ress.srcBuffer, 1, nextToLoad, srcFile);
         if (!readSize)
             break;   /* empty file or stream */
+        LZ5IO_scanFeed(ress.srcBuffer, readSize);
+        g_progressDone += readSize;
 
         while ((pos < readSize) || (decodedBytes == ress.dstBufferSize))   /* still to read, or still to flush */
         {
@@ -1733,9 +2171,9 @@ static unsigned long long LZ5IO_decompressLZ5F(dRess_t ress, FILE* srcFile, FILE
             {
                 /* Write Block */
                 filesize += decodedBytes;
-                if (g_maxOutput != 0 && filesize > g_maxOutput)
+                if (g_maxOutput != 0 && g_decodedSoFar + filesize > g_maxOutput)   /* every frame of the file together */
                     EXM_THROW(1, "Decoded size exceeds --max-output");
-                DISPLAYUPDATE(2, "\rDecompressed : %u MB  ", (unsigned)(filesize>>20));
+                LZ5IO_progressTick("decompress", g_progressDone);
                 storedSkips = LZ5IO_fwriteSparse(dstFile, ress.dstBuffer, decodedBytes, storedSkips);
             }
 
@@ -1761,6 +2199,8 @@ static unsigned long long LZ5IO_passThrough(FILE* finput, FILE* foutput, unsigne
     unsigned long long total = MAGICNUMBER_SIZE;
     unsigned storedSkips = 0;
 
+    if (g_maxOutput != 0 && g_decodedSoFar + total > g_maxOutput)
+        EXM_THROW(1, "Decoded size exceeds --max-output");
     sizeCheck = fwrite(MNstore, 1, MAGICNUMBER_SIZE, foutput);
     if (sizeCheck != MAGICNUMBER_SIZE) EXM_THROW(50, "Pass-through write error");
 
@@ -1768,6 +2208,8 @@ static unsigned long long LZ5IO_passThrough(FILE* finput, FILE* foutput, unsigne
     {
         read = fread(buffer, 1, PTSIZE, finput);
         total += read;
+        if (g_maxOutput != 0 && g_decodedSoFar + total > g_maxOutput)
+            EXM_THROW(1, "Decoded size exceeds --max-output");
         storedSkips = LZ5IO_fwriteSparse(foutput, buffer, read, storedSkips);
     }
 
@@ -1776,68 +2218,249 @@ static unsigned long long LZ5IO_passThrough(FILE* finput, FILE* foutput, unsigne
 }
 
 
+/* ************************************************** */
+/* Frame scanner: --max-memory / --max-output on every frame */
+/* ************************************************** */
+
+/* The decoder allocates its buffers once it has read a frame header, and it
+ * reads the stream in pieces: a limit checked only on the first frame of a
+ * seekable file can be bypassed with stdin, with concatenated frames or with
+ * a skippable frame in front. This scanner follows the same bytes the decoder
+ * receives and checks the limits of every frame header before the decoder
+ * gets to it. It never rejects anything by itself: when the stream does not
+ * parse, it goes quiet and the decoder reports its own error. */
+typedef enum {
+    LZ5IO_scan_magic = 0,
+    LZ5IO_scan_flags,
+    LZ5IO_scan_headerRest,
+    LZ5IO_scan_skipSize,
+    LZ5IO_scan_skipData,
+    LZ5IO_scan_blockHeader,
+    LZ5IO_scan_blockData,
+    LZ5IO_scan_contentChecksum,
+    LZ5IO_scan_dead
+} LZ5IO_scanState_t;
+
+static struct {
+    LZ5IO_scanState_t state;
+    unsigned pos;                 /* bytes collected in buf */
+    unsigned long long remaining; /* bytes still to drop */
+    int contentChecksum;
+    unsigned char buf[16];
+} g_scan;
+
+static void LZ5IO_scanReset(void)
+{
+    memset(&g_scan, 0, sizeof(g_scan));
+    g_scan.state = LZ5IO_scan_magic;
+}
+
+static void LZ5IO_scanCheckHeader(void)
+{
+    const unsigned char* const h = g_scan.buf;
+    unsigned const blockSizeID = (h[5] >> 4) & 7;
+    if (g_maxMemory != 0 && LZ5IO_getBlockSizeBytes(blockSizeID) > g_maxMemory)
+        EXM_THROW(1, "Frame block size exceeds --max-memory");
+    if (g_maxOutput != 0 && (h[4] & 0x08) && LZ5IO_readLE64v(h + 6) > g_maxOutput)
+        EXM_THROW(1, "Frame content size exceeds --max-output");
+}
+
+/* copy up to n bytes into buf + offset; returns the number copied */
+static size_t LZ5IO_scanTake(const unsigned char** p, size_t* size, unsigned n, unsigned offset)
+{
+    size_t const need = n - g_scan.pos;
+    size_t const take = (*size < need) ? *size : need;
+    memcpy(g_scan.buf + offset + g_scan.pos, *p, take);
+    g_scan.pos += (unsigned)take;
+    *p += take;
+    *size -= take;
+    return take;
+}
+
+static void LZ5IO_scanFeed(const void* data, size_t size)
+{
+    const unsigned char* p = (const unsigned char*)data;
+    while (size > 0 && g_scan.state != LZ5IO_scan_dead) {
+        switch (g_scan.state) {
+        case LZ5IO_scan_magic:
+            LZ5IO_scanTake(&p, &size, 4, 0);
+            if (g_scan.pos < 4) return;
+            g_scan.pos = 0;
+            {   unsigned const magic = LZ5IO_readLE32(g_scan.buf);
+                if (magic == LZ5IO_MAGICNUMBER) g_scan.state = LZ5IO_scan_flags;
+                else if (LZ5IO_isSkippableMagicNumber(magic)) g_scan.state = LZ5IO_scan_skipSize;
+                else g_scan.state = LZ5IO_scan_dead;
+            }
+            break;
+
+        case LZ5IO_scan_flags:
+            LZ5IO_scanTake(&p, &size, 2, 4);
+            if (g_scan.pos < 2) return;
+            g_scan.pos = 0;
+            {   unsigned const flg = g_scan.buf[4];
+                unsigned const bd = g_scan.buf[5];
+                /* the decoder's own rules: anything else is its error to report */
+                if (((flg >> 6) & 3) != 1 || (flg & 0x13) != 0 || (bd & 0x8F) != 0 || ((bd >> 4) & 7) < 1)
+                    g_scan.state = LZ5IO_scan_dead;
+                else {
+                    g_scan.contentChecksum = (int)((flg >> 2) & 1);
+                    g_scan.remaining = ((flg & 0x08) ? 8u : 0u) + 1u;   /* content size + header checksum */
+                    g_scan.state = LZ5IO_scan_headerRest;
+                }
+            }
+            break;
+
+        case LZ5IO_scan_headerRest:
+            {   unsigned const need = (unsigned)g_scan.remaining;
+                LZ5IO_scanTake(&p, &size, need, 6);
+                if (g_scan.pos < need) return;
+                g_scan.pos = 0;
+                {   unsigned const hdrLen = 6 + need - 1;   /* without the checksum byte */
+                    if ((unsigned char)(XXH32(g_scan.buf + 4, hdrLen - 4, 0) >> 8) != g_scan.buf[hdrLen])
+                        g_scan.state = LZ5IO_scan_dead;
+                    else {
+                        LZ5IO_scanCheckHeader();
+                        g_scan.state = LZ5IO_scan_blockHeader;
+                    }
+                }
+            }
+            break;
+
+        case LZ5IO_scan_skipSize:
+            LZ5IO_scanTake(&p, &size, 4, 0);
+            if (g_scan.pos < 4) return;
+            g_scan.pos = 0;
+            g_scan.remaining = LZ5IO_readLE32(g_scan.buf);
+            g_scan.state = LZ5IO_scan_skipData;
+            break;
+
+        case LZ5IO_scan_blockHeader:
+            LZ5IO_scanTake(&p, &size, 4, 0);
+            if (g_scan.pos < 4) return;
+            g_scan.pos = 0;
+            {   unsigned const blockHeader = LZ5IO_readLE32(g_scan.buf);
+                unsigned const blockSize = blockHeader & 0x7FFFFFFFU;   /* bit 31: uncompressed block */
+                if (blockSize == 0)   /* end mark */
+                    g_scan.state = g_scan.contentChecksum ? LZ5IO_scan_contentChecksum : LZ5IO_scan_magic;
+                else {
+                    g_scan.remaining = blockSize;
+                    g_scan.state = LZ5IO_scan_blockData;
+                }
+            }
+            break;
+
+        case LZ5IO_scan_contentChecksum:
+            LZ5IO_scanTake(&p, &size, 4, 0);
+            if (g_scan.pos < 4) return;
+            g_scan.pos = 0;
+            g_scan.state = LZ5IO_scan_magic;
+            break;
+
+        case LZ5IO_scan_skipData:
+        case LZ5IO_scan_blockData:
+            {   unsigned long long const take = (size < g_scan.remaining) ? size : g_scan.remaining;
+                p += take;
+                size -= (size_t)take;
+                g_scan.remaining -= take;
+                if (g_scan.remaining == 0) {
+                    g_scan.state = (g_scan.state == LZ5IO_scan_skipData) ? LZ5IO_scan_magic : LZ5IO_scan_blockHeader;
+                    g_scan.pos = 0;
+                }
+            }
+            break;
+
+        default:
+            return;
+        }
+    }
+}
+
+/* bytes dropped without being read (a seeked skippable area) */
+static void LZ5IO_scanSkip(unsigned long long bytes)
+{
+    if (g_scan.state != LZ5IO_scan_skipData) return;
+    g_scan.remaining = (bytes >= g_scan.remaining) ? 0 : g_scan.remaining - bytes;
+    if (g_scan.remaining == 0) {
+        g_scan.state = LZ5IO_scan_magic;
+        g_scan.pos = 0;
+    }
+}
+
+
 #define ENDOFSTREAM ((unsigned long long)-1)
 static unsigned g_magicRead = 0;
+static unsigned g_streamsSeen = 0;   /* streams met in the current file */
 static unsigned long long selectDecoder(dRess_t ress, FILE* finput, FILE* foutput)
 {
     unsigned char MNstore[MAGICNUMBER_SIZE];
     unsigned magicNumber, size;
     int errorNb;
     size_t nbReadBytes;
-    static unsigned nbCalls = 0;
 
-    /* init */
-    nbCalls++;
-
-    /* Check Archive Header */
-    if (g_magicRead)
-    {
-      magicNumber = g_magicRead;
-      g_magicRead = 0;
-    }
-    else
-    {
-      nbReadBytes = fread(MNstore, 1, MAGICNUMBER_SIZE, finput);
-      if (nbReadBytes==0) return ENDOFSTREAM;                  /* EOF */
-      if (nbReadBytes != MAGICNUMBER_SIZE) EXM_THROW(40, "Unrecognized header : Magic Number unreadable");
-      magicNumber = LZ5IO_readLE32(MNstore);   /* Little Endian format */
-    }
-    if (LZ5IO_isSkippableMagicNumber(magicNumber)) magicNumber = LZ5IO_SKIPPABLE0;  /* fold skippable magic numbers */
-
-    switch(magicNumber)
-    {
-    case LZ5IO_MAGICNUMBER:
-        return LZ5IO_decompressLZ5F(ress, finput, foutput);
-    case LZ5IO_SKIPPABLE0:
-        DISPLAYLEVEL(4, "Skipping detected skippable area \n");
-        nbReadBytes = fread(MNstore, 1, 4, finput);
-        if (nbReadBytes != 4) EXM_THROW(42, "Stream error : skippable size unreadable");
-        size = LZ5IO_readLE32(MNstore);     /* Little Endian format */
-        /* stdin may be a pipe, where MSVC's fseek() reports success without skipping ;
-         * and fseek() takes a long, 32 bits on Windows : seek only files, by sizes it can hold */
-        errorNb = ((finput == stdin) || (size > 0x7FFFFFFFU)) ? -1 : fseek(finput, (long)size, SEEK_CUR);
-        if (errorNb != 0)   /* read the area and drop it */
+    for (;;) {
+        /* Check Archive Header */
+        g_streamsSeen++;
+        if (g_magicRead)
         {
-            while (size > 0)
+          magicNumber = g_magicRead;
+          g_magicRead = 0;
+          LZ5IO_writeLE32(MNstore, magicNumber);
+        }
+        else
+        {
+          nbReadBytes = fread(MNstore, 1, MAGICNUMBER_SIZE, finput);
+          if (nbReadBytes==0) return ENDOFSTREAM;                  /* EOF */
+          if (nbReadBytes != MAGICNUMBER_SIZE) EXM_THROW(40, "Unrecognized header : Magic Number unreadable");
+          magicNumber = LZ5IO_readLE32(MNstore);   /* Little Endian format */
+        }
+        LZ5IO_scanFeed(MNstore, MAGICNUMBER_SIZE);
+        g_progressDone += MAGICNUMBER_SIZE;
+        if (LZ5IO_isSkippableMagicNumber(magicNumber)) magicNumber = LZ5IO_SKIPPABLE0;  /* fold skippable magic numbers */
+
+        switch(magicNumber)
+        {
+        case LZ5IO_MAGICNUMBER:
+            return LZ5IO_decompressLZ5F(ress, finput, foutput);
+        case LZ5IO_SKIPPABLE0:
+            DISPLAYLEVEL(4, "Skipping detected skippable area \n");
+            nbReadBytes = fread(MNstore, 1, 4, finput);
+            if (nbReadBytes != 4) EXM_THROW(42, "Stream error : skippable size unreadable");
+            size = LZ5IO_readLE32(MNstore);     /* Little Endian format */
+            LZ5IO_scanFeed(MNstore, 4);
+            g_progressDone += 4;
+            /* stdin may be a pipe, where MSVC's fseek() reports success without skipping ;
+             * and fseek() takes a long, 32 bits on Windows : seek only files, by sizes it can hold */
+            errorNb = ((finput == stdin) || (size > 0x7FFFFFFFU)) ? -1 : fseek(finput, (long)size, SEEK_CUR);
+            if (errorNb != 0)   /* read the area and drop it */
             {
-                size_t const toRead = (size > ress.srcBufferSize) ? ress.srcBufferSize : size;
-                if (fread(ress.srcBuffer, 1, toRead, finput) != toRead)
+                while (size > 0)
+                {
+                    size_t const toRead = (size > ress.srcBufferSize) ? ress.srcBufferSize : size;
+                    if (fread(ress.srcBuffer, 1, toRead, finput) != toRead)
+                        EXM_THROW(43, "Stream error : cannot skip skippable area");
+                    LZ5IO_scanFeed(ress.srcBuffer, toRead);
+                    size -= (unsigned)toRead;
+                }
+            } else {
+                LZ5IO_scanSkip(size);
+                /* seeking past the end of a file is not an error: make sure the area is really there */
+                if (size > 0 && (fseek(finput, -1L, SEEK_CUR) != 0 || fgetc(finput) == EOF))
                     EXM_THROW(43, "Stream error : cannot skip skippable area");
-                size -= (unsigned)toRead;
             }
+            g_progressDone += size;   /* 0 after the read-and-drop branch */
+            continue;   /* a loop, not recursion: a long run of skippable frames used to overflow the stack */
+        EXTENDED_FORMAT;
+        default:
+            if (g_streamsSeen == 1)   /* just started */
+            {
+                /* -f copies data that is not lz5 through unchanged, but a test must not pass it */
+                if (g_overwrite && !g_testOnly)
+                    return LZ5IO_passThrough(finput, foutput, MNstore);
+                EXM_THROW(44,"Unrecognized header : file cannot be decoded");   /* Wrong magic number at the beginning of 1st stream */
+            }
+            DISPLAYLEVEL(2, "lz5: stream followed by unrecognized data\n");
+            return ENDOFSTREAM;
         }
-        return selectDecoder(ress, finput, foutput);
-    EXTENDED_FORMAT;
-    default:
-        if (nbCalls == 1)   /* just started */
-        {
-            /* -f copies data that is not lz5 through unchanged, but a test must not pass it */
-            if (g_overwrite && !g_testOnly)
-                return LZ5IO_passThrough(finput, foutput, MNstore);
-            EXM_THROW(44,"Unrecognized header : file cannot be decoded");   /* Wrong magic number at the beginning of 1st stream */
-        }
-        DISPLAYLEVEL(2, "Stream followed by unrecognized data\n");
-        return ENDOFSTREAM;
     }
 }
 
@@ -1849,16 +2472,18 @@ static int LZ5IO_decompressFile_extRess(dRess_t ress, const char* input_filename
     FILE* foutput;
 
 
-    if (g_dryRun) {
+    if (g_dryRun && !g_forceTestOnly) {   /* t verifies anyway: -n cannot turn a test into a no-op */
         DISPLAYLEVEL(2, "would decompress %s -> %s\n", input_filename, output_filename);
         return 0;
     }
-    if (strcmp(input_filename, stdinmark))
-        LZ5IO_checkDecodeLimits(input_filename);
+    g_streamsSeen = 0;     /* the first stream of this file is "just started" */
+    g_decodedSoFar = 0;
+    LZ5IO_scanReset();
 
     /* Init */
     if (LZ5IO_getFiles(input_filename, output_filename, &finput, &foutput))
         return 1;
+    LZ5IO_progressStart(strcmp(input_filename, stdinmark) ? LZ5IO_GetFileSize(input_filename) : 0);
 
     /* sparse file */
     if (g_sparseFileSupport) { SET_SPARSE_FILE_MODE(foutput); }
@@ -1868,20 +2493,28 @@ static int LZ5IO_decompressFile_extRess(dRess_t ress, const char* input_filename
     do
     {
         decodedSize = selectDecoder(ress, finput, foutput);
-        if (decodedSize != ENDOFSTREAM)
+        if (decodedSize != ENDOFSTREAM) {
             filesize += decodedSize;
+            g_decodedSoFar = filesize;
+            if (g_maxOutput != 0 && filesize > g_maxOutput)
+                EXM_THROW(1, "Decoded size exceeds --max-output");
+        }
     } while (decodedSize != ENDOFSTREAM);
 
     /* Final Status */
-    DISPLAYLEVEL(2, "\r%79s\r", "");
+    if (g_progressShown) DISPLAY("\r%79s\r", "");
     if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorResult());
     DISPLAYLEVEL(2, "Successfully decoded %llu bytes \n", filesize);
     if (g_displayLevel >= 2) DISPLAY("%s", LZ5IO_colorReset());
 
     /* Close (output is flushed, synced and renamed into place) */
     fclose(finput);
-    if (LZ5IO_closeOutput(foutput, output_filename, 1))
-        EXM_THROW(35, "Write error : cannot finalize %s", output_filename);
+    g_pendingInput = NULL;
+    {
+        int const finish = LZ5IO_closeOutput(foutput, output_filename, 1);
+        if (finish == 11) EXM_THROW(11, "Operation aborted : %s already exists", output_filename);
+        if (finish != 0) EXM_THROW(35, "Write error : cannot finalize %s", output_filename);
+    }
 
     return 0;
 }
@@ -1928,9 +2561,27 @@ int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSiz
     for (i=0; i<ifntSize; i++)
     {
         size_t ifnSize = strlen(inFileNamesTable[i]);
+        if (g_forceTestOnly) {   /* t: whatever the names are, verify and write nothing */
+            if (setjmp(g_fileErrorJmp) == 0) {
+                g_catchFileErrors = 1;
+                missingFiles += LZ5IO_decompressFile_extRess(ress, inFileNamesTable[i], nulmark);
+                g_catchFileErrors = 0;
+            } else {
+                g_catchFileErrors = 0;
+                missingFiles++;
+                (void)LZ5F_freeDecompressionContext(ress.dCtx);
+                ress.dCtx = NULL;   /* never free it twice when the new one cannot be created */
+                if (LZ5F_isError(LZ5F_createDecompressionContext(&ress.dCtx, LZ5F_VERSION))) {
+                    LZ5IO_freeDResources(ress);
+                    free(outFileName);
+                    return 1;
+                }
+            }
+            continue;
+        }
         if (ifnSize <= suffixSize)
         {
-            DISPLAYLEVEL(1, "File extension doesn't match expected LZ5_EXTENSION (%4s); will not process file: %s\n", suffix, inFileNamesTable[i]);
+            DISPLAYLEVEL(1, "lz5: %s: file extension does not match the expected LZ5_EXTENSION (%s); not processed\n", inFileNamesTable[i], suffix);
             skippedFiles++;
             continue;
         }
@@ -1938,7 +2589,7 @@ int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSiz
         if (ofnSize <= ifnSize-suffixSize+1) { free(outFileName); ofnSize = ifnSize + 20; outFileName = (char*)malloc(ofnSize); if (outFileName==NULL) exit(1); }
         if (strcmp(suffixPtr, suffix) != 0)
         {
-            DISPLAYLEVEL(1, "File extension doesn't match expected LZ5_EXTENSION (%4s); will not process file: %s\n", suffix, inFileNamesTable[i]);
+            DISPLAYLEVEL(1, "lz5: %s: file extension does not match the expected LZ5_EXTENSION (%s); not processed\n", inFileNamesTable[i], suffix);
             skippedFiles++;
             continue;
         }
@@ -1961,15 +2612,16 @@ int LZ5IO_decompressMultipleFilenames(const char** inFileNamesTable, int ifntSiz
             g_catchFileErrors = 0;
             missingFiles++;
             (void)LZ5F_freeDecompressionContext(ress.dCtx);
+            ress.dCtx = NULL;   /* never free it twice when the new one cannot be created */
             if (LZ5F_isError(LZ5F_createDecompressionContext(&ress.dCtx, LZ5F_VERSION))) {
                 LZ5IO_freeDResources(ress);
                 free(outFileName);
-                return missingFiles + skippedFiles;
+                return 1;
             }
         }
     }
 
     LZ5IO_freeDResources(ress);
     free(outFileName);
-    return missingFiles + skippedFiles;
+    return (missingFiles + skippedFiles) ? 1 : 0;
 }

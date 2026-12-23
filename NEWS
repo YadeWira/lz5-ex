@@ -1,3 +1,65 @@
+lz5-ex v1.5.7
+Correctness and safety release. The format, the library API and every compressed
+byte are unchanged.
+
+Command line:
+- `t` never writes. `-o`, `--output-dir` and `-c`/`--stdout` are refused, `t -m`
+  verifies every file whatever its name, creating nothing, and `t -n` still
+  verifies (it used to do nothing and report success). The value of an option is
+  never taken for a command: `lz5 -o t file` compresses into the file `t` and
+  keeps the input.
+- the decode limits apply to every frame: `--max-memory` and `--max-output` are
+  checked on each frame header of a stream, also from stdin, after another frame
+  and after a skippable frame (they used to look only at the first frame of a
+  seekable file). A declared content size over `--max-output` is refused before
+  decoding. A size that does not fit in 64 bits is a usage error.
+- skippable frames: a long run is a loop instead of recursion (1.5 million empty
+  skippable frames used to overflow the stack), and an area that ends past the end
+  of the file is an error instead of being skipped in silence.
+- a FIFO or a device as input no longer hangs the default verification: it is
+  skipped with a notice (silenced by `-q`).
+- a symlink destination is written atomically next to its target, so the link
+  stays valid; a dangling link is written through. On Windows, where the target
+  cannot be resolved without privileges, the link is always written through, so
+  the write is not atomic there.
+- without `-f` the final name is never replaced: the temporary is linked into
+  place only if the name does not exist (a lost race is exit 11). Replacing a
+  file keeps its mode. Answering yes at the prompt replaces that file only.
+- temporaries are named `<output>.lz5tmp.<pid>.XXXXXX` and created exclusively, so
+  they cannot be confused with another program's; `--clean-temps` removes only
+  those, and only when their process is gone; `-n` removes nothing. A destination
+  name too long to take the suffix gets `.lz5tmp.<pid>.XXXXXX` in its directory
+  instead (it used to fail with error 13).
+- `-m`: no more leaked descriptors, exit 1 when a file fails, and every file is
+  checked on its own (a second file that is not an LZ5 stream used to pass).
+- Ctrl+C, Ctrl+Break and closing the console window remove the temporary (also
+  through `SetConsoleCtrlHandler` on Windows, and also while the temporary is
+  being verified); so does a file size limit (`SIGXFSZ`).
+- messages carry the `lz5: ` prefix; `-q` silences the notices as well.
+- progress follows the c-ex standard: a bar with percentage and ETA on a terminal
+  (a spinner when the size is unknown), a new line only after 100 ms and 1% more,
+  and plain spaced lines without control characters when stderr is redirected.
+  `--color=always` without virtual terminal support on Windows says so.
+- `list` and `info` validate the frame header as the decoder does (version and
+  header checksum), `info` shows the memory decoding needs, `--json` is valid
+  UTF-8 whatever the file name, and a failed write to stdout is an error. A file
+  that cannot be read (a directory, for one) is an error, not an empty listing.
+- `-o=FILE` works, and `--verify-max`, `--progress` and `--color` accept their
+  value after a space. `--verify --stdout` stops at `--verify-max` while writing.
+
+Library:
+- the block decoders reject a match with offset 0, which used to copy
+  uninitialised memory, and a match that reaches before the start of the output
+  or of the dictionary. With a dictionary of 4 MB or more neither was checked.
+  No LZ5 encoder writes such a match.
+- `LZ5F_compressEnd` checks that the destination can hold the end of the frame
+  before writing it.
+- `LZ5F_decompress` called with no source and no destination (the
+  `LZ5F_getFrameInfo` pattern) returns the size hint without touching them; it
+  no longer computes pointers from a null destination when the next block is a
+  stored one, which `LZ5F_getFrameInfo` hit on such frames.
+- `LZ5F_compressUpdate` with no input does not read its source pointer.
+
 lz5-ex v1.5.6
 Command-line and maintenance release. The format, the library API and every
 compressed byte are unchanged.

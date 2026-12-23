@@ -9,7 +9,7 @@ Reference for `programs/lz5`. The same options and exit codes apply to the 32-bi
 |---|---|
 | `lz5 a FILE...` | compress (alias of `-z`) |
 | `lz5 x FILE...` | decompress (alias of `-d`) |
-| `lz5 t FILE...` | decode and verify in memory; write nothing |
+| `lz5 t FILE...` | decode and verify in memory; write nothing, whatever the file names |
 | `lz5 list FILE...` | one line per frame: original size if stored, compressed size, block size, CRC |
 | `lz5 info FILE...` | describe a file; `not an LZ5 stream` with exit 0 |
 | `lz5 bench FILE...` | measure compression and decompression on this machine |
@@ -32,7 +32,7 @@ with `-m`. A third positional without `-m` is a usage error. `list` and `info` a
 | `-0` ... `-15` | compression level (default `-0`); above 15 acts as 15 |
 | `-d`, `--decompress`, `--uncompress` | decompress (default for a `.lz5` name) |
 | `-z`, `--compress` | force compression, even for a `.lz5` input |
-| `-t`, `--test` | decode and verify; write nothing |
+| `-t`, `--test` | decode and verify; write nothing (`-o` and `--output-dir` are refused) |
 | `-f`, `--force` | overwrite an existing output; `--no-force` undoes it |
 | `-o FILE` | exact output path (value separate or with `=`, never glued) |
 | `--output-dir=DIR` | put automatic output names inside `DIR` |
@@ -44,13 +44,13 @@ with `-m`. A third positional without `-m` is a usage error. `list` and `info` a
 | `--[no-]sparse` | sparse output on files (default on; always off on stdout) |
 | `--verify`, `--no-verify` | verify compression before publishing (default on for file outputs) |
 | `--verify-max=SIZE` | limit for `--verify` with `--stdout` (default 64 MB) |
-| `--max-output=SIZE` | stop decoding above SIZE bytes |
-| `--max-memory=SIZE` | refuse a frame whose block size exceeds SIZE |
+| `--max-output=SIZE` | stop decoding above SIZE bytes (all frames together; a declared content size is refused before decoding) |
+| `--max-memory=SIZE` | refuse a frame whose block size exceeds SIZE (every frame, also from stdin) |
 | `-n`, `--dry-run` | show what would be done, write nothing |
-| `--clean-temps` | remove this program's temporaries older than one hour |
+| `--clean-temps` | remove this program's temporaries older than one hour whose process is gone |
 | `--no-sync` | skip `fsync`/`_commit` and the directory sync |
 | `--color=auto\|always\|never` | colour for errors and results (auto: TTY, not `NO_COLOR`, not `TERM=dumb`) |
-| `--progress=auto\|always\|never`, `--no-progress` | progress on stderr (auto: TTY only) |
+| `--progress=auto\|always\|never`, `--no-progress` | progress on stderr: bar with percentage and ETA on a terminal, plain spaced lines when redirected (auto: TTY only) |
 | `--json` | JSON lines for `list` and `info` |
 | `-v`, `--verbose` | verbose messages |
 | `-q`, `--quiet` | suppress warnings; `-qq` also suppresses errors |
@@ -76,14 +76,31 @@ automatic name is used only when standard output is a terminal (`file` → `file
   must be a seekable file; with `--stdout` verification is off unless `--verify` is given,
   in which case the output is buffered up to `--verify-max` (or exit 2 if it does not fit).
   `--no-verify` disables it.
-- **`x` and `t` check what the frame can prove**: the declared content size against
-  `--max-output` and the block size against `--max-memory` before decoding, then the
-  decode, then the XXH32 content checksum when the frame carries it.
+- **`x` and `t` check what the frame can prove**, on every frame of the stream (also
+  from stdin, after another frame and after a skippable frame): the declared content
+  size against `--max-output` and the block size against `--max-memory` before
+  decoding, then the decode, then the XXH32 content checksum when the frame carries
+  it. A match with offset 0, a frame version other than 1, a wrong header checksum
+  and a skippable area that ends past the end of the file are all rejected.
 - **Output = input is refused even with `-f`**, by path, symlink, hard link, or stdin
   redirected from the output.
 - **Atomic writes**: a temporary in the same directory, `fsync`/`_commit`, `rename` into
   place, and a directory sync. A failed or interrupted run leaves at most a
-  `<output>.tmp.XXXXXX`; the final name is never truncated. Signals remove the temporary.
+  `<output>.lz5tmp.<pid>.XXXXXX`; the final name is never truncated. Signals, closing
+  the console window and a file size limit remove the temporary. A destination name
+  too long to take the suffix gets `.lz5tmp.<pid>.XXXXXX` in its directory.
+- **An existing output is never replaced without `-f`**: the temporary is linked into
+  place only if the name does not exist, so a file that appears meanwhile is kept
+  (exit 11). With `-f` the mode of the file being replaced is kept. A symlink
+  destination is written next to its target, so the link stays valid; a dangling link
+  is written through. On Windows the link is always written through, so that write
+  is not atomic.
+- **`t` never writes**: `-o`, `--output-dir` and `-c`/`--stdout` are refused, `t -m`
+  tests any file name, and `t -n` still verifies.
+- **`list` and `info` need a readable file**: a read error (a directory, for one) is
+  an error.
+- **A FIFO or a device as input** cannot be read twice: the default verification of `a`
+  is skipped with a notice instead of waiting forever.
 - **Several files**: a failure does not stop the run; it continues and exits 1 at the end.
   An empty file is valid; a directory as input, or a missing input, is an error.
 

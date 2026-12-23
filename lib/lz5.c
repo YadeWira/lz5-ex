@@ -1011,7 +1011,12 @@ FORCE_INLINE int LZ5_decompress_generic(
     const int dec64table[] = {0, 0, 0, -1, 0, 1, 2, 3};
 
     const int safeDecode = (endOnInput==endOnInputSize);
-    const int checkOffset = ((safeDecode) && (dictSize < (int)(LZ5_DICT_SIZE)));
+    /* Every safe decode validates the offset, whatever the dictionary size.
+     * Upstream skipped the check for a dictionary of LZ5_DICT_SIZE or more,
+     * which is redundant when offsets are 16-bit (they can never reach past
+     * such a dictionary) but not here: an LZ5 offset is larger, so without the
+     * check a match could read before the dictionary, or at offset 0. */
+    const int checkOffset = safeDecode;
 
     size_t last_off = 1;
 
@@ -1057,7 +1062,7 @@ FORCE_INLINE int LZ5_decompress_generic(
                 }
                 last_off = offset;
                 /* compare distances, not pointers: see the general path below */
-                if ((checkOffset) && (unlikely(offset > (size_t)(op - lowLimit)))) goto _output_error;   /* Error : offset outside buffers */
+                if ((checkOffset) && (unlikely(offset == 0 || offset > (size_t)(op - lowLimit)))) goto _output_error;   /* offset 0 is invalid: lz5_Block_format.md */   /* Error : offset outside buffers */
                 match = op - offset;
                 if (likely(offset >= 8) && likely((token & ML_MASK) != ML_MASK) && ((dict!=usingExtDict) || (match >= lowPrefix)))
                 {
@@ -1188,7 +1193,7 @@ FORCE_INLINE int LZ5_decompress_generic(
          * low address (32-bit systems; qemu-user on ARM64 showed it), wraps around
          * to a huge pointer that passed the old "match < lowLimit" test - the
          * decoder then copied from a wild address. Inherited from LZ5 1.5.0. */
-        if ((checkOffset) && (unlikely(offset > (size_t)(op - lowLimit)))) goto _output_error;   /* Error : offset outside buffers */
+        if ((checkOffset) && (unlikely(offset == 0 || offset > (size_t)(op - lowLimit)))) goto _output_error;   /* offset 0 is invalid: lz5_Block_format.md */   /* Error : offset outside buffers */
         match = op - offset;
 
         /* get matchlength */

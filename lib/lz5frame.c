@@ -597,7 +597,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
     LZ5F_cctx_t* cctxPtr = (LZ5F_cctx_t*)compressionContext;
     size_t blockSize = cctxPtr->maxBlockSize;
     const BYTE* srcPtr = (const BYTE*)srcBuffer;
-    const BYTE* const srcEnd = srcPtr + srcSize;
+    const BYTE* const srcEnd = (srcPtr == NULL) ? NULL : srcPtr + srcSize;   /* NULL + 0 is undefined */
     BYTE* const dstStart = (BYTE*)dstBuffer;
     BYTE* dstPtr = dstStart;
     LZ5F_lastBlockStatus lastBlockCompressed = notDone;
@@ -620,7 +620,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
         if (sizeToCopy > srcSize)
         {
             /* add src to tmpIn buffer */
-            memcpy(cctxPtr->tmpIn + cctxPtr->tmpInSize, srcBuffer, srcSize);
+            if (srcSize > 0) memcpy(cctxPtr->tmpIn + cctxPtr->tmpInSize, srcBuffer, srcSize);   /* NULL,0 is not a valid memcpy */
             srcPtr = srcEnd;
             cctxPtr->tmpInSize += srcSize;
             /* still needs some CRC */
@@ -629,7 +629,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
         {
             /* complete tmpIn block and then compress it */
             lastBlockCompressed = fromTmpBuffer;
-            memcpy(cctxPtr->tmpIn + cctxPtr->tmpInSize, srcBuffer, sizeToCopy);
+            if (sizeToCopy > 0) memcpy(cctxPtr->tmpIn + cctxPtr->tmpInSize, srcBuffer, sizeToCopy);
             srcPtr += sizeToCopy;
 
             dstPtr += LZ5F_compressBlock(dstPtr, cctxPtr->tmpIn, blockSize, compress, cctxPtr->lz5CtxPtr);
@@ -639,7 +639,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
         }
     }
 
-    while ((size_t)(srcEnd - srcPtr) >= blockSize)
+    while (srcEnd != NULL && (size_t)(srcEnd - srcPtr) >= blockSize)   /* NULL - NULL is undefined */
     {
         /* compress full block */
         lastBlockCompressed = fromSrcBuffer;
@@ -647,7 +647,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
         srcPtr += blockSize;
     }
 
-    if ((cctxPtr->prefs.autoFlush) && (srcPtr < srcEnd))
+    if ((cctxPtr->prefs.autoFlush) && (srcEnd != NULL) && (srcPtr < srcEnd))
     {
         /* compress remaining input < blockSize */
         lastBlockCompressed = fromSrcBuffer;
@@ -682,7 +682,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
     }
 
     /* some input data left, necessarily < blockSize */
-    if (srcPtr < srcEnd)
+    if (srcEnd != NULL && srcPtr < srcEnd)
     {
         /* fill tmp buffer */
         size_t sizeToCopy = srcEnd - srcPtr;
@@ -691,7 +691,7 @@ size_t LZ5F_compressUpdate(LZ5F_compressionContext_t compressionContext, void* d
     }
 
     if (cctxPtr->prefs.frameInfo.contentChecksumFlag == LZ5F_contentChecksumEnabled)
-        XXH32_update(&(cctxPtr->xxh), srcBuffer, srcSize);
+        if (srcSize) XXH32_update(&(cctxPtr->xxh), srcBuffer, srcSize);
 
     cctxPtr->totalInSize += srcSize;
     return dstPtr - dstStart;
@@ -753,10 +753,19 @@ size_t LZ5F_compressEnd(LZ5F_compressionContext_t compressionContext, void* dstB
     BYTE* const dstStart = (BYTE*)dstBuffer;
     BYTE* dstPtr = dstStart;
     size_t errorCode;
+    size_t const frameEndSize = 4 + ((cctxPtr->prefs.frameInfo.contentChecksumFlag == LZ5F_contentChecksumEnabled) ? 4 : 0);
+
+    /* Decide before flushing: the flush consumes the buffered block, so a call
+     * refused afterwards could not be retried with a larger buffer. What the
+     * flush may write is bounded by what it asks for (tmpInSize + 8). */
+    if (dstMaxSize < ((cctxPtr->tmpInSize > 0) ? (cctxPtr->tmpInSize + 8) : 0) + frameEndSize)
+        return (size_t)-LZ5F_ERROR_dstMaxSize_tooSmall;
 
     errorCode = LZ5F_flush(compressionContext, dstBuffer, dstMaxSize, compressOptionsPtr);
     if (LZ5F_isError(errorCode)) return errorCode;
     dstPtr += errorCode;
+
+    if (errorCode > dstMaxSize || dstMaxSize - errorCode < frameEndSize) return (size_t)-LZ5F_ERROR_dstMaxSize_tooSmall;   /* unreachable: checked above */
 
     LZ5F_writeLE32(dstPtr, 0);
     dstPtr+=4;   /* endMark */
@@ -1088,8 +1097,11 @@ size_t LZ5F_decompress(LZ5F_decompressionContext_t decompressionContext,
     const BYTE* const srcStart = (const BYTE*)srcBuffer;
     const BYTE* const srcEnd = (srcStart == NULL) ? NULL : srcStart + *srcSizePtr;
     const BYTE* srcPtr = srcStart;
-    BYTE* const dstStart = (BYTE*)dstBuffer;
-    BYTE* const dstEnd = (dstStart == NULL) ? NULL : dstStart + *dstSizePtr;
+    /* A destination of capacity 0 (LZ5F_getFrameInfo) must still be a valid
+     * pointer: the stages subtract and pass it even when nothing is copied. */
+    BYTE dummyDst;
+    BYTE* const dstStart = (dstBuffer == NULL) ? &dummyDst : (BYTE*)dstBuffer;
+    BYTE* const dstEnd = (dstBuffer == NULL) ? &dummyDst : dstStart + *dstSizePtr;
     BYTE* dstPtr = dstStart;
     const BYTE* selectedIn = NULL;
     unsigned doAnotherStage = 1;
@@ -1100,6 +1112,14 @@ size_t LZ5F_decompress(LZ5F_decompressionContext_t decompressionContext,
     if (decompressOptionsPtr==NULL) decompressOptionsPtr = &optionsNull;
     *srcSizePtr = 0;
     *dstSizePtr = 0;
+
+    if (srcBuffer == NULL && dstBuffer == NULL) {
+        /* no buffers at all: only the next-size hint is wanted (LZ5F_getFrameInfo
+         * after the header was decoded). Running the stages with NULL pointers
+         * would be undefined behaviour. */
+        size_t const pending = (dctxPtr->tmpInTarget > dctxPtr->tmpInSize) ? (dctxPtr->tmpInTarget - dctxPtr->tmpInSize) : 0;
+        return pending + BHSize;
+    }
 
     /* expect to continue decoding src buffer where it left previously */
     if (dctxPtr->srcExpect != NULL)

@@ -8,7 +8,7 @@
 #   liblz5-devel  headers + pkg-config       (BSD)
 
 Name:           lz5
-Version:        1.5.6
+Version:        1.5.7
 Release:        1%{?dist}
 Summary:        Fast and efficient LZ5 compression library
 
@@ -71,6 +71,11 @@ make -C programs DESTDIR=%{buildroot} PREFIX=/usr install
 %{_includedir}/lz5*.h
 
 %changelog
+* Wed Dec 23 2026 LZ5 maintainers <lz5@example.org> - 1.5.7-1
+- Correctness and safety release: `t` never writes, decode limits on every frame,
+  offset 0 and bad frame headers rejected, skippable frames as a loop, atomic
+  no-replace writes with the mode kept, c-ex v0.19 presentation. Format, API and
+  compressed bytes unchanged. See NEWS.
 * Thu Dec 03 2026 LZ5 maintainers <lz5@example.org> - 1.5.6-1
 - Command-line release: common c-ex commands (a, x, t, list, info, bench,
   selftest), atomic writes, refusal to write over the input, verification

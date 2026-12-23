@@ -107,13 +107,14 @@ static unsigned long long LZ5IO_parseSize(const char* text, int* ok)
     *ok = 0;
     if (p == NULL || *p < '0' || *p > '9') return 0;
     while (*p >= '0' && *p <= '9') {
-        if (value > (~0ULL) / 10) return 0;
-        value = value * 10 + (unsigned long long)(*p - '0');
+        unsigned const d = (unsigned)(*p - '0');
+        if (value > ((~0ULL) - d) / 10) return 0;
+        value = value * 10 + d;
         p++;
     }
-    if (*p == 'K' || *p == 'k') { value <<= 10; p++; }
-    else if (*p == 'M' || *p == 'm') { value <<= 20; p++; }
-    else if (*p == 'G' || *p == 'g') { value <<= 30; p++; }
+    if (*p == 'K' || *p == 'k') { if (value > (~0ULL >> 10)) return 0; value <<= 10; p++; }
+    else if (*p == 'M' || *p == 'm') { if (value > (~0ULL >> 20)) return 0; value <<= 20; p++; }
+    else if (*p == 'G' || *p == 'g') { if (value > (~0ULL >> 30)) return 0; value <<= 30; p++; }
     if (*p == 'B' || *p == 'b') p++;
     if (*p != 0) return 0;
     *ok = 1;
@@ -199,7 +200,7 @@ static void LZ5IO_commandUsage(cliCommand command)
 #define EXM_THROW(error, ...)                                             \
 {                                                                         \
     DEBUGOUTPUT("Error defined at %s, line %i : \n", __FILE__, __LINE__); \
-    DISPLAYLEVEL(1, "Error %i : ", error);                                \
+    DISPLAYLEVEL(1, "lz5: Error %i : ", error);                                \
     DISPLAYLEVEL(1, __VA_ARGS__);                                         \
     DISPLAYLEVEL(1, "\n");                                                \
     exit(error);                                                          \
@@ -365,7 +366,7 @@ static void version_advanced(void)
 
 static int badusage(void)
 {
-    DISPLAYLEVEL(1, "Incorrect parameters\n");
+    DISPLAYLEVEL(1, "lz5: Incorrect parameters\n");
     if (displayLevel >= 1) usage();
     exit(g_newCli ? 2 : 1);
 }
@@ -377,6 +378,15 @@ static void waitEnter(void)
     (void)getchar();
 }
 
+
+/* --color / --progress values: 0 auto, 1 always, 2 never, -1 invalid */
+static int parsePresentationMode(const char* v)
+{
+    if (!strcmp(v, "auto")) return 0;
+    if (!strcmp(v, "always")) return 1;
+    if (!strcmp(v, "never")) return 2;
+    return -1;
+}
 
 int main(int argc, char** argv)
 {
@@ -394,7 +404,7 @@ int main(int argc, char** argv)
     const char* input_filename=0;
     const char* output_filename=0;
     const char* outputDir=0;
-    int outputExplicit=0, cleanTemps=0, verifyExplicit=0;
+    int outputExplicit=0, cleanTemps=0, verifyExplicit=0, testMode=0, dryRun=0, quietExplicit=0;
     char* dynNameSpace=0;
     const char** inFileNames = NULL;
     unsigned ifnIdx=0;
@@ -416,9 +426,19 @@ int main(int argc, char** argv)
         int k;
         int afterDoubleDash = 0;
         for (k=1; k<argc; k++) {
-            if (!afterDoubleDash && !strcmp(argv[k], "--")) { afterDoubleDash = 1; continue; }
+            const char* a = argv[k];
+            if (!afterDoubleDash && !strcmp(a, "--")) { afterDoubleDash = 1; continue; }
             if (afterDoubleDash) break;
-            if (argv[k][0]=='-' && argv[k][1]!=0) continue;   /* option; '-' itself is a bare token */
+            if (a[0]=='-' && a[1]!=0) {
+                /* options that take the next argv as their value: skip it too */
+                size_t al = strlen(a);
+                if (!strcmp(a, "-o") || !strcmp(a, "--output-dir") || !strcmp(a, "--max-output")
+                    || !strcmp(a, "--max-memory") || !strcmp(a, "--verify-max")
+                    || !strcmp(a, "--color") || !strcmp(a, "--progress")
+                    || (a[1]!='-' && al>1 && a[al-1]=='o' && strchr(a, '=') == NULL))   /* -oFILE is not a cluster: -o=FILE carries its value */
+                    k++;
+                continue;   /* option; '-' itself is a bare token */
+            }
             break;
         }
         if (k < argc && !afterDoubleDash) {
@@ -433,7 +453,7 @@ int main(int argc, char** argv)
     }
     if (g_command == CMD_A) { decode = 0; forceCompress = 1; }
     if (g_command == CMD_X) { decode = 1; }
-    if (g_command == CMD_T) { decode = 1; LZ5IO_setOverwrite(1); output_filename = nulmark; }
+    if (g_command == CMD_T) { decode = 1; LZ5IO_setOverwrite(1); output_filename = nulmark; testMode = 1; }
     if (g_command == CMD_BENCH) { bench = 1; multiple_inputs = 1; if (inFileNames == NULL) inFileNames = (const char**)malloc(argc * sizeof(char*)); }
     if (g_command == CMD_LIST || g_command == CMD_INFO) {
         collectAll = 1;
@@ -443,6 +463,7 @@ int main(int argc, char** argv)
         for (i=1; i<argc; i++)
             if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
                 LZ5IO_commandUsage(g_command);
+                free((void*)inFileNames);
                 return 0;
             }
     }
@@ -462,7 +483,7 @@ int main(int argc, char** argv)
         if ((!strcmp(argument, "--decompress"))
          || (!strcmp(argument, "--uncompress"))) { decode = 1; continue; }
         if (!strcmp(argument,  "--multiple")) { multiple_inputs = 1; if (inFileNames==NULL) inFileNames = (const char**)malloc(argc * sizeof(char*)); continue; }
-        if (!strcmp(argument,  "--test")) { decode = 1; LZ5IO_setOverwrite(1); output_filename=nulmark; continue; }
+        if (!strcmp(argument,  "--test")) { decode = 1; LZ5IO_setOverwrite(1); output_filename=nulmark; testMode = 1; continue; }
         if (!strcmp(argument,  "--force")) { LZ5IO_setOverwrite(1); continue; }
         if (!strcmp(argument,  "--no-force")) { LZ5IO_setOverwrite(0); continue; }
         if ((!strcmp(argument, "--stdout"))
@@ -474,12 +495,12 @@ int main(int argc, char** argv)
         if (!strcmp(argument,  "--sparse")) { LZ5IO_setSparseFile(2); continue; }
         if (!strcmp(argument,  "--no-sparse")) { LZ5IO_setSparseFile(0); continue; }
         if (!strcmp(argument,  "--verbose")) { displayLevel=4; continue; }
-        if (!strcmp(argument,  "--quiet")) { if (displayLevel) displayLevel--; continue; }
+        if (!strcmp(argument,  "--quiet")) { if (displayLevel) displayLevel--; quietExplicit = 1; continue; }
         if (!strcmp(argument,  "--json")) { g_json = 1; continue; }
-        if (!strcmp(argument,  "--version")) { version_advanced(); return 0; }
-        if (!strcmp(argument,  "--help")) { usage_advanced(); return 0; }
-        if (!strncmp(argument, "--output-dir=", 13)) { outputDir = argument + 13; LZ5IO_setOutputDir(outputDir); continue; }
-        if (!strcmp(argument,  "--output-dir")) { if (i + 1 >= argc) badusage(); outputDir = argv[++i]; LZ5IO_setOutputDir(outputDir); continue; }
+        if (!strcmp(argument,  "--version")) { version_advanced(); free((void*)inFileNames); return 0; }
+        if (!strcmp(argument,  "--help")) { usage_advanced(); free((void*)inFileNames); return 0; }
+        if (!strncmp(argument, "--output-dir=", 13)) { outputDir = argument + 13; if (outputDir[0]==0) badusage(); LZ5IO_setOutputDir(outputDir); continue; }
+        if (!strcmp(argument,  "--output-dir")) { if (i + 1 >= argc || argv[i+1][0]==0) badusage(); outputDir = argv[++i]; LZ5IO_setOutputDir(outputDir); continue; }
         if (!strncmp(argument, "--max-output=", 13)) {
             int ok; unsigned long long const v = LZ5IO_parseSize(argument + 13, &ok);
             if (!ok) badusage();
@@ -514,26 +535,32 @@ int main(int argc, char** argv)
             LZ5IO_setVerifyMax(v);
             continue;
         }
+        if (!strcmp(argument,  "--verify-max")) {
+            int ok; unsigned long long v;
+            if (i + 1 >= argc) badusage();
+            v = LZ5IO_parseSize(argv[++i], &ok);
+            if (!ok) badusage();
+            LZ5IO_setVerifyMax(v);
+            continue;
+        }
         if (!strcmp(argument,  "--verify")) { LZ5IO_setVerify(1); verifyExplicit = 1; continue; }
         if (!strcmp(argument,  "--no-verify")) { LZ5IO_setVerify(0); continue; }
-        if (!strcmp(argument,  "--dry-run")) { LZ5IO_setDryRun(1); continue; }
+        if (!strcmp(argument,  "--dry-run")) { LZ5IO_setDryRun(1); dryRun = 1; continue; }
         if (!strcmp(argument,  "--no-sync")) { LZ5IO_setNoSync(1); continue; }
         if (!strcmp(argument,  "--clean-temps")) { cleanTemps = 1; continue; }
         if (!strcmp(argument,  "--no-progress")) { LZ5IO_setProgressMode(2); continue; }
-        if (!strncmp(argument, "--progress=", 11)) {
-            const char* v = argument + 11;
-            if (!strcmp(v, "auto")) LZ5IO_setProgressMode(0);
-            else if (!strcmp(v, "always")) LZ5IO_setProgressMode(1);
-            else if (!strcmp(v, "never")) LZ5IO_setProgressMode(2);
-            else badusage();
+        if (!strncmp(argument, "--progress=", 11) || !strcmp(argument, "--progress")) {
+            const char* v = (argument[10] == '=') ? argument + 11 : ((i + 1 < argc) ? argv[++i] : NULL);
+            int const mode = (v != NULL) ? parsePresentationMode(v) : -1;
+            if (mode < 0) badusage();
+            LZ5IO_setProgressMode(mode);
             continue;
         }
-        if (!strncmp(argument, "--color=", 8)) {
-            const char* v = argument + 8;
-            if (!strcmp(v, "auto")) LZ5IO_setColorMode(0);
-            else if (!strcmp(v, "always")) LZ5IO_setColorMode(1);
-            else if (!strcmp(v, "never")) LZ5IO_setColorMode(2);
-            else badusage();
+        if (!strncmp(argument, "--color=", 8) || !strcmp(argument, "--color")) {
+            const char* v = (argument[7] == '=') ? argument + 8 : ((i + 1 < argc) ? argv[++i] : NULL);
+            int const mode = (v != NULL) ? parsePresentationMode(v) : -1;
+            if (mode < 0) badusage();
+            LZ5IO_setColorMode(mode);
             continue;
         }
         if (!strcmp(argument,  "--keep")) { continue; }   /* keep source file (default anyway; just for xz/lzma compatibility) */
@@ -558,8 +585,10 @@ int main(int argc, char** argv)
                     cLevel = 0;
                     while ((*argument >= '0') && (*argument <= '9'))
                     {
-                        cLevel *= 10;
-                        cLevel += *argument - '0';
+                        if (cLevel < 100000) {   /* saturate: no signed overflow on long digit strings */
+                            cLevel *= 10;
+                            cLevel += *argument - '0';
+                        }
                         argument++;
                     }
                     argument--;
@@ -583,7 +612,7 @@ int main(int argc, char** argv)
                 case 'c': forceStdout=1; output_filename=stdoutmark; displayLevel=1; break;
 
                     /* Test integrity */
-                case 't': decode=1; LZ5IO_setOverwrite(1); output_filename=nulmark; break;
+                case 't': decode=1; LZ5IO_setOverwrite(1); output_filename=nulmark; testMode = 1; break;
 
                     /* Overwrite */
                 case 'f': LZ5IO_setOverwrite(1); break;
@@ -592,13 +621,20 @@ int main(int argc, char** argv)
                 case 'v': displayLevel=4; break;
 
                     /* Quiet mode */
-                case 'q': if (displayLevel) displayLevel--; break;
+                case 'q': if (displayLevel) displayLevel--; quietExplicit = 1; break;
 
                     /* keep source file (default anyway, so useless) (for xz/lzma compatibility) */
                 case 'k': break;
 
                     /* Exact output path (c-ex common option) */
                 case 'o':
+                    if (argument[1] == '=') {   /* -o=FILE */
+                        if (argument[2] == 0) badusage();
+                        output_filename = argument + 2;
+                        outputExplicit = 1;
+                        argument += strlen(argument) - 1;   /* the value is not a cluster of options */
+                        break;
+                    }
                     if (argument[1] != 0) badusage();   /* values are separate or with =, never glued */
                     if (i + 1 >= argc) badusage();
                     output_filename = argv[++i];
@@ -606,7 +642,7 @@ int main(int argc, char** argv)
                     break;
 
                     /* Dry run (c-ex common option) */
-                case 'n': LZ5IO_setDryRun(1); break;
+                case 'n': LZ5IO_setDryRun(1); dryRun = 1; break;
 
                     /* Modify Block Properties */
                 case 'B':
@@ -619,10 +655,10 @@ int main(int argc, char** argv)
                         case 'X': LZ5IO_setBlockChecksumMode(1); argument ++; break;   /* currently disabled */
                         default : 
                             {
-                                int B = atoi(argument+1);
+                                long const B = strtol(argument+1, NULL, 10);
                                 if (B >= 1 && B <= 7)
                                 {
-                                    blockSize = LZ5IO_setBlockSizeID(B);
+                                    blockSize = LZ5IO_setBlockSizeID((int)B);
                                 //    printf("LZ5IO_setBlockSizeID %d %d\n", B, blockSize);
                                     BMK_setBlocksize(blockSize);
                                     argument++;
@@ -654,8 +690,11 @@ int main(int argc, char** argv)
                         unsigned iters = 0;
                         while ((argument[1] >='0') && (argument[1] <='9'))
                         {
-                            iters *= 10;
-                            iters += argument[1] - '0';
+                            if (iters < 99) {   /* documented range is 1..9; larger values act as 99 */
+                                iters *= 10;
+                                iters += argument[1] - '0';
+                                if (iters > 99) iters = 99;
+                            }
                             argument++;
                         }
                         BMK_setNbIterations(iters);
@@ -694,14 +733,31 @@ _positional:
 
         /* A third positional argument is a usage error for the common commands. */
         if (g_newCli && !multiple_inputs) badusage();
-        DISPLAYLEVEL(1, "Warning : %s won't be used ! Do you want multiple input files (-m) ? \n", argument);
+        DISPLAYLEVEL(1, "lz5: %s won't be used ! Do you want multiple input files (-m) ? \n", argument);
     }
+
+    /* -o - means standard output, like the positional '-' */
+    if (outputExplicit && output_filename != NULL && !strcmp(output_filename, "-")) { output_filename = stdoutmark; forceStdout = 1; }
+
+    /* t verifies in memory and never writes: it takes no output option */
+    if (testMode) {
+        if (outputExplicit || outputDir != NULL || !strcmp(output_filename, stdoutmark)) {
+            DISPLAYLEVEL(1, "lz5: t does not write: -o, --output-dir and -c are not allowed\n");
+            badusage();
+        }
+        LZ5IO_setTestOnly(1);
+    }
+    LZ5IO_setQuietExplicit(quietExplicit);
 
     if (cleanTemps) {
         int removed = 0;
-        removed += LZ5IO_cleanTemps(NULL);
-        if (outputDir != NULL) removed += LZ5IO_cleanTemps(outputDir);
-        DISPLAYLEVEL(2, "Removed %d old temporary file(s)\n", removed);
+        if (dryRun) {
+            DISPLAYLEVEL(2, "would remove old temporary files\n");
+        } else {
+            removed += LZ5IO_cleanTemps(NULL);
+            if (outputDir != NULL) removed += LZ5IO_cleanTemps(outputDir);
+            DISPLAYLEVEL(2, "Removed %d old temporary file(s)\n", removed);
+        }
         /* --clean-temps alone is an action, not a compression request. */
         if (g_command == CMD_NONE && input_filename == NULL && ifnIdx == 0) return 0;
     }
@@ -710,8 +766,8 @@ _positional:
     if (!decode) DISPLAYLEVEL(4, "Blocks size : %i KB\n", blockSize>>10);
 
     /* -m and -b take their files from the command line : there must be one */
-    if (multiple_inputs && (ifnIdx == 0)) { DISPLAYLEVEL(1, "%s needs at least one file name\n", bench ? "-b" : "-m"); badusage(); }
-    if (multiple_inputs && outputExplicit) { DISPLAYLEVEL(1, "-o cannot be combined with multiple files\n"); badusage(); }
+    if (multiple_inputs && (ifnIdx == 0)) { DISPLAYLEVEL(1, "lz5: %s needs at least one file name\n", bench ? "-b" : "-m"); badusage(); }
+    if (multiple_inputs && outputExplicit) { DISPLAYLEVEL(1, "lz5: -o cannot be combined with multiple files\n"); badusage(); }
 
     /* Commands that do not go through the compressor/decompressor */
     if (g_command == CMD_SELFTEST) {
@@ -726,7 +782,7 @@ _positional:
         int failures = 0;
         unsigned k;
         if (ifnIdx == 0) {
-            DISPLAYLEVEL(1, "%s needs at least one file name\n", g_command == CMD_LIST ? "list" : "info");
+            DISPLAYLEVEL(1, "lz5: %s needs at least one file name\n", g_command == CMD_LIST ? "list" : "info");
             badusage();
         }
         LZ5IO_setNotificationLevel(displayLevel);
@@ -747,7 +803,7 @@ _positional:
     /* Check if input is defined as console; trigger an error in this case */
     if (!strcmp(input_filename, stdinmark) && IS_CONSOLE(stdin) )
     {
-        DISPLAYLEVEL(1, "refusing to read from a console\n");
+        DISPLAYLEVEL(1, "lz5: refusing to read from a console\n");
         exit(1);
     }
 
@@ -789,7 +845,7 @@ _positional:
             outl = inl;
             if (inl>4)
                 while ((outl >= inl-4) && (input_filename[outl] ==  extension[outl-inl+4])) dynNameSpace[outl--]=0;
-            if (outl != inl-5) { DISPLAYLEVEL(1, "Cannot determine an output filename\n"); badusage(); }
+            if (outl != inl-5) { DISPLAYLEVEL(1, "lz5: Cannot determine an output filename\n"); badusage(); }
             output_filename = dynNameSpace;
             DISPLAYLEVEL(2, "Decoding file %s \n", output_filename);
         }
@@ -807,7 +863,7 @@ _positional:
     /* --verify with --stdout buffers the output up to --verify-max. */
     if (verifyExplicit && !decode && !strcmp(output_filename, stdoutmark)) {
         if (!strcmp(input_filename, stdinmark)) {
-            DISPLAYLEVEL(1, "--verify requires a file input\n");
+            DISPLAYLEVEL(1, "lz5: --verify requires a file input\n");
             badusage();
         }
         LZ5IO_setVerifyStdout(1);
@@ -816,7 +872,7 @@ _positional:
     /* Check if output is defined as console; trigger an error in this case */
     if (!strcmp(output_filename,stdoutmark) && !forceStdout && IS_CONSOLE(stdout))
     {
-        DISPLAYLEVEL(1, "refusing to write to console without -c\n");
+        DISPLAYLEVEL(1, "lz5: refusing to write to console without -c\n");
         exit(1);
     }
 

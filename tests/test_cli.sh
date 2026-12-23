@@ -331,7 +331,147 @@ if script -qec true /dev/null >/dev/null 2>&1; then
     check "answering y on a terminal overwrites it" same q.lz5 c0.lz5
 fi
 
-check "no temporary output is left behind" sh -c '! ls ./*.tmp.* 2>/dev/null'
+# --- 1.5.7 regressions ---
+case "$(uname -s 2>/dev/null)" in *MINGW*|*MSYS*|*CYGWIN*|*Windows*) iswin=1 ;; *) iswin=0 ;; esac
+
+# `t` verifies and never writes: it takes no output option, and -m tests any name
+refuse "t rejects -o"                          "$LZ5" t -o out.bin c0.lz5 </dev/null
+check  "t -o wrote nothing"                    sh -c '! [ -e out.bin ]'
+refuse "t rejects --output-dir"                "$LZ5" t --output-dir=dir c0.lz5 </dev/null
+check  "t --output-dir created nothing"        sh -c '! [ -e dir ]'
+mkdir -p mdir; cp c0.lz5 mdir/a.lz5; cp c0.lz5 mdir/b.lz5; cp c0.lz5 mdir/noext
+check  "t -m verifies files with any name"     sh -c '"$0" -q t -m mdir/a.lz5 mdir/b.lz5 mdir/noext </dev/null' "$LZ5"
+check  "t -m wrote nothing"                    sh -c '[ "$(ls mdir | wc -l)" -eq 3 ]'
+
+# the value of an option is never a command: `-o t` writes the file t
+"$LZ5" -q -f -o t text >/dev/null 2>&1 </dev/null
+check "-o t compresses into the file t"        same t c0.lz5
+check "-o t keeps the input"                   sh -c '[ "$(wc -c < text)" -eq 1500000 ]'
+"$LZ5" -q -f -o=eq.bin text >/dev/null 2>&1 </dev/null
+check "-o=FILE"                                same eq.bin c0.lz5
+
+# limits apply to every frame: also from stdin, after another frame, after a skippable one
+"$LZ5" -q -f -B2 rand b2.lz5
+"$LZ5" -q -f empty e.lz5
+cat e.lz5 b2.lz5 > two.lz5
+{ printf '\x50\x2a\x4d\x18\x04\x00\x00\x00abcd'; cat b2.lz5; } > skip.lz5
+refuse "--max-memory on the second frame"      sh -c '"$0" -q t --max-memory=128K two.lz5 </dev/null' "$LZ5"
+refuse "--max-memory after a skippable frame"  sh -c '"$0" -q t --max-memory=128K skip.lz5 </dev/null' "$LZ5"
+refuse "--max-memory from stdin"               sh -c '"$0" -q -d --max-memory=128K -c < b2.lz5 > /dev/null' "$LZ5"
+check  "--max-memory large enough passes"      sh -c '"$0" -q t --max-memory=256K two.lz5 </dev/null' "$LZ5"
+refuse "--max-output counts every frame"       sh -c '"$0" -q t --max-output=200000 two.lz5 </dev/null' "$LZ5"
+check  "--max-output large enough passes"      sh -c '"$0" -q t --max-output=400000 two.lz5 </dev/null' "$LZ5"
+refuse "an overflowing --max-output"           sh -c '"$0" -q t --max-output=99999999999999999999999 e.lz5 </dev/null' "$LZ5"
+refuse "--max-output 2^64"                     sh -c '"$0" -q t --max-output=18446744073709551616 e.lz5 </dev/null' "$LZ5"
+refuse "--output-dir= (empty)"                 sh -c '"$0" -q --output-dir= text out </dev/null' "$LZ5"
+# --max-output counts every frame together, and nothing beyond the limit reaches stdout
+cat b2.lz5 b2.lz5 > twice.lz5
+"$LZ5" -q -d --max-output=400000 -c twice.lz5 > over.out 2>/dev/null; rc=$?
+check "--max-output over two frames fails"     sh -c "[ $rc -ne 0 ]"
+check "and stdout got at most the limit"       sh -c "[ $(wc -c < over.out) -le 400000 ]"
+# a value that ends in o is still a value: -o=video does not swallow the command
+mkdir -p oo; cp c0.lz5 oo/a.lz5
+check "-o=FILE ending in o keeps the command"  sh -c 'cd oo && "$0" -q x -o=video a.lz5 </dev/null && cmp -s video ../text' "$LZ5"
+
+# skippable frames: a long run is a loop, and a truncated area is an error
+printf '\x50\x2a\x4d\x18\xe8\x03\x00\x00xxxxxxxxxx' > trunc.lz5
+refuse "a truncated skippable area is an error" sh -c '"$0" -q t trunc.lz5 </dev/null' "$LZ5"
+printf '\x50\x2a\x4d\x18\x00\x00\x00\x00' > one.skip
+i=0; while [ $i -lt 7 ]; do cat one.skip one.skip one.skip one.skip one.skip one.skip one.skip one.skip > ten.skip; mv ten.skip one.skip; i=$((i+1)); done
+check "two million skippable frames do not overflow the stack" sh -c '"$0" -q t one.skip </dev/null' "$LZ5"
+rm -f one.skip
+
+# the decoder rejects these; list must not call them valid
+printf '\x05\x22\x4d\x18\x60\x10\x8e\x0a\x00\x00\x00\x07\x00\x00\x05\x28\x68\x65\x6c\x6c\x6f\x00\x00\x00\x00' > off0.lz5
+refuse "a block with offset 0 is rejected"     sh -c '"$0" -q t off0.lz5 </dev/null' "$LZ5"
+cp c0.lz5 ver2.lz5; printf '\xa4' | dd of=ver2.lz5 bs=1 seek=4 conv=notrunc 2>/dev/null
+refuse "a frame with version 2 is rejected"    sh -c '"$0" -q t ver2.lz5 </dev/null' "$LZ5"
+refuse "list rejects it too"                   sh -c '"$0" -q list ver2.lz5 </dev/null' "$LZ5"
+check "list still accepts a good frame"        sh -c '"$0" -q list c0.lz5 </dev/null' "$LZ5"
+# a frame with block checksums is not supported: list and info must say so, like the decoder
+cp c0.lz5 bc.lz5; printf '\x74' | dd of=bc.lz5 bs=1 seek=4 conv=notrunc 2>/dev/null
+refuse "t rejects a frame with block checksums" sh -c '"$0" -q t bc.lz5 </dev/null' "$LZ5"
+refuse "list rejects it too"                    sh -c '"$0" -q list bc.lz5 </dev/null' "$LZ5"
+refuse "info rejects it too"                    sh -c '"$0" -q info bc.lz5 </dev/null' "$LZ5"
+# a read error is not a clean end (a directory, for one), and -n cannot turn a test into a no-op
+mkdir -p adir
+refuse "list on a directory is an error"        sh -c '"$0" -q list adir </dev/null' "$LZ5"
+refuse "info on a directory is an error"        sh -c '"$0" -q info adir </dev/null' "$LZ5"
+refuse "t -n on a broken file fails"            sh -c '"$0" -q t -n broken.lz5 </dev/null' "$LZ5"
+check  "t -n on a good file passes"             sh -c '"$0" -q t -n c0.lz5 </dev/null' "$LZ5"
+# a long destination name still gets its temporary next to it (both forms of the name)
+if [ $iswin -eq 0 ]; then
+    long245=$(printf 'l%.0s' $(seq 1 245)); long225=$(printf 'l%.0s' $(seq 1 225))
+    check "a 245-byte destination name works"    sh -c '"$0" -q -f text "$1" </dev/null && "$0" -q -dc "$1" | cmp -s - text' "$LZ5" "$long245"
+    check "a 225-byte destination name works"    sh -c '"$0" -q -f text "$1" </dev/null && "$0" -q -dc "$1" | cmp -s - text' "$LZ5" "$long225"
+fi
+
+# -m: a failure does not stop the rest, the exit code says so, and every file is checked
+cp c0.lz5 g1.lz5; cp c0.lz5 g2.lz5; head -c 20 c0.lz5 > broken.lz5
+refuse "-m returns 1 when a file fails"        sh -c '"$0" -q -d -m -f g1.lz5 broken.lz5 g2.lz5 </dev/null' "$LZ5"
+check  "-m decoded the first and the last"     sh -c 'cmp -s g1 text && cmp -s g2 text'
+check  "-m left no output for the broken one"  sh -c '! [ -e broken ]'
+printf 'not lz5' > notlz5.lz5; cp c0.lz5 h1.lz5
+refuse "-m: a second file that is not LZ5"     sh -c '"$0" -q -d -m h1.lz5 notlz5.lz5 </dev/null' "$LZ5"
+check  "-m: no empty output for it"            sh -c '! [ -e notlz5 ]'
+if ( ulimit -n 40 ) 2>/dev/null; then
+    mkdir -p many; for i in $(seq 1 200); do cp e.lz5 "many/f$i.lz5"; done
+    ( ulimit -n 40; "$LZ5" -q -d -m -f many/*.lz5 >/dev/null 2>&1 </dev/null )
+    check "-m with 200 files under ulimit -n 40 (no descriptor leak)" sh -c '[ -f many/f200 ]'
+fi
+
+# `--` ends the options: a file called `t` is a file, not the t command
+mkdir -p dd; cp c0.lz5 dd/t
+refuse "t with -c is refused"                  sh -c 'cd dd && "$0" -q -dc t </dev/null >/dev/null 2>&1' "$LZ5"
+check  "t with -c wrote nothing"               sh -c '! [ -e dd/out.bin ]'
+refuse "t --stdout is refused"                 sh -c '"$0" -q t --stdout c0.lz5 </dev/null >/dev/null 2>&1' "$LZ5"
+check "with --, it is the file t"                            sh -c 'cd dd && "$0" -q -dc -- t </dev/null | cmp -s - ../text' "$LZ5"
+check  "--version names the compiler and the system"         sh -c '"$0" --version 2>&1 | grep -q "Compiler:"' "$LZ5"
+
+# --json is valid UTF-8 whatever the file name (bytes that are not UTF-8 become \ufffd)
+if [ $iswin -eq 0 ]; then
+    cp c0.lz5 "$(printf 'n\xf5m.lz5')";             "$LZ5" -q list --json "$(printf 'n\xf5m.lz5')"             > j1.out 2>/dev/null
+    cp c0.lz5 "$(printf 'n\xe0\x80\x80m.lz5')";     "$LZ5" -q list --json "$(printf 'n\xe0\x80\x80m.lz5')"     > j2.out 2>/dev/null
+    cp c0.lz5 "$(printf 'n\xed\xa0\x80m.lz5')";     "$LZ5" -q list --json "$(printf 'n\xed\xa0\x80m.lz5')"     > j3.out 2>/dev/null
+    cp c0.lz5 "$(printf 'n\xf4\x90\x80\x80m.lz5')"; "$LZ5" -q list --json "$(printf 'n\xf4\x90\x80\x80m.lz5')" > j4.out 2>/dev/null
+    check "--json is valid UTF-8 for any file name" sh -c 'for f in j1.out j2.out j3.out j4.out; do iconv -f UTF-8 -t UTF-8 "$f" >/dev/null 2>&1 || exit 1; grep -q "ufffd" "$f" || exit 1; done'
+fi
+# a finished single-block file reports 100%, whatever its size (1500001 is not a multiple of 100)
+head -c 1500001 /dev/urandom > pbig
+"$LZ5" -15 -f -o pbig.lz5 pbig --progress=always 2> pbig.err >/dev/null </dev/null
+check "a finished single-block file shows 100%"  sh -c 'grep "^compress " pbig.err | grep -q "(100%)"'
+
+# notices, progress and colour on a redirected stderr
+"$LZ5" -c text 2> n1.err >/dev/null </dev/null
+"$LZ5" -q -c text 2> n2.err >/dev/null </dev/null
+check "the verification notice is shown"       grep -q "verification skipped" n1.err
+check "-q silences it"                         sh -c '! grep -q "verification skipped" n2.err'
+"$LZ5" -v -f text pv.out 2> pv.err >/dev/null </dev/null
+# (on Windows the CRT turns every "\n" into "\r\n", so only a CR inside a line counts)
+check "no carriage returns when stderr is not a terminal" sh -c '! grep -q "$(printf "\r.")" pv.err'
+check "'--verify-max 1M' (separate value)"     sh -c '"$0" -q --verify-max 1M --verify --stdout text > /dev/null </dev/null' "$LZ5"
+check "'--progress never'"                     sh -c '"$0" -q --progress never -c text > /dev/null </dev/null' "$LZ5"
+check "'--color never'"                        sh -c '"$0" -q --color never -c text > /dev/null </dev/null' "$LZ5"
+
+if [ $iswin -eq 0 ] && command -v timeout >/dev/null 2>&1 && mkfifo fifo 2>/dev/null; then
+    ( cat text > fifo ) & feeder=$!
+    timeout 60 "$LZ5" -q -c fifo > fifo.lz5 2>/dev/null; rc=$?
+    kill $feeder 2>/dev/null; wait $feeder 2>/dev/null
+    check "a FIFO input does not hang with the default verification" sh -c "[ $rc -eq 0 ]"
+    "$LZ5" -q -dc fifo.lz5 > fifo.out 2>/dev/null
+    check "and is compressed correctly"         same fifo.out text
+fi
+if [ $iswin -eq 0 ] && ln -s target.bin link.lz5 2>/dev/null; then
+    echo old > target.bin
+    "$LZ5" -q -f text link.lz5 >/dev/null 2>&1 </dev/null
+    check "a symlink destination stays a link"  sh -c '[ -L link.lz5 ]'
+    check "and its target holds the frame"     sh -c '"$0" -q -dc target.bin | cmp -s - text' "$LZ5"
+    ln -s new.bin dangling.lz5
+    "$LZ5" -q text dangling.lz5 >/dev/null 2>&1 </dev/null
+    check "a dangling symlink is written through" sh -c '[ -L dangling.lz5 ] && [ -f new.bin ]'
+fi
+
+check "no temporary output is left behind" sh -c '! ls ./*.lz5tmp.* 2>/dev/null'
 
 echo
 echo "checks: $((pass+fail))   failures: $fail"

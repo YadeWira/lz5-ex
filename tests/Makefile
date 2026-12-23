@@ -13,6 +13,8 @@
 #                     output decodes to the prefix it reports
 #   test_frame_ctx    a reused LZ5F context compresses each frame at its own
 #                     level, like a fresh one; blockSizeID above 7 is rejected
+#   test_dict_offsets offset 0 and out-of-range offsets are rejected with a
+#                     dictionary of any size; compressEnd can be retried
 
 CC       ?= cc
 CFLAGS   ?= -O2 -std=gnu99
@@ -21,7 +23,7 @@ LZ5DIR   := ../lib
 CPPFLAGS := -I$(LZ5DIR) -DXXH_NAMESPACE=LZ5_
 
 LIB_SRC  := $(LZ5DIR)/lz5.c $(LZ5DIR)/lz5hc.c $(LZ5DIR)/lz5frame.c $(LZ5DIR)/xxhash.c
-TESTS    := test_hc_tables test_stream test_decode_fuzz test_bound test_destsize test_frame_ctx
+TESTS    := test_hc_tables test_stream test_decode_fuzz test_bound test_destsize test_frame_ctx test_dict_offsets
 
 .PHONY: all test clean
 
@@ -45,6 +47,7 @@ test: $(TESTS)
 	./test_bound
 	./test_destsize
 	./test_frame_ctx
+	./test_dict_offsets
 
 clean:
 	rm -f $(TESTS)
