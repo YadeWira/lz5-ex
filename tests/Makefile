@@ -15,6 +15,8 @@
 #                     level, like a fresh one; blockSizeID above 7 is rejected
 #   test_dict_offsets offset 0 and out-of-range offsets are rejected with a
 #                     dictionary of any size; compressEnd can be retried
+#   test_low_address  level 0 on 32-bit does not read the empty (NULL) entries of
+#                     its table when the input lies below 4 MB
 
 CC       ?= cc
 CFLAGS   ?= -O2 -std=gnu99
@@ -23,7 +25,7 @@ LZ5DIR   := ../lib
 CPPFLAGS := -I$(LZ5DIR) -DXXH_NAMESPACE=LZ5_
 
 LIB_SRC  := $(LZ5DIR)/lz5.c $(LZ5DIR)/lz5hc.c $(LZ5DIR)/lz5frame.c $(LZ5DIR)/xxhash.c
-TESTS    := test_hc_tables test_stream test_decode_fuzz test_bound test_destsize test_frame_ctx test_dict_offsets
+TESTS    := test_hc_tables test_stream test_decode_fuzz test_bound test_destsize test_frame_ctx test_dict_offsets test_low_address
 
 .PHONY: all test clean
 
@@ -48,6 +50,7 @@ test: $(TESTS)
 	./test_destsize
 	./test_frame_ctx
 	./test_dict_offsets
+	./test_low_address
 
 clean:
 	rm -f $(TESTS)

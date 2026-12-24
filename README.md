@@ -15,7 +15,7 @@ lz5 -d file.lz5        # -> file
 
 The same `LZ5_*` functions, header names and `liblz5.so.1` as LZ5 1.5.0: a program built
 against it links against lz5-ex unchanged. Streams interchange with LZ5 1.5.0 in both
-directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.7
+directions, and every stream any version of lz5-ex wrote still decodes. On Silesia, 1.5.8
 is faster than LZ5 1.5.0 at all 16 levels, with the same or smaller output.
 
 The common c-ex command line is included: `a`, `x`, `t`, `list`, `info`, `bench` and
@@ -70,13 +70,13 @@ Download the archive and `SHA256SUMS` into the same directory, then:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf lz5-ex-1.5.7-linux-x86_64.tar.gz
-lz5-ex-1.5.7-linux-x86_64/lz5 -V
+tar xzf lz5-ex-1.5.8-linux-x86_64.tar.gz
+lz5-ex-1.5.8-linux-x86_64/lz5 -V
 ```
 
 On macOS, `shasum -a 256 -c --ignore-missing SHA256SUMS` checks the hash, and the
 downloaded binary is quarantined; after checking it:
-`xattr -d com.apple.quarantine lz5-ex-1.5.7-macos-arm64/lz5`. On Windows, unzip and run
+`xattr -d com.apple.quarantine lz5-ex-1.5.8-macos-arm64/lz5`. On Windows, unzip and run
 `lz5.exe`.
 See [Installing][wInstall].
 
@@ -145,7 +145,7 @@ Measured on the [Silesia corpus](http://sun.aei.polsl.pl/~sdeor/index.php?page=s
 one core of an Intel Xeon E5-2697A v4 @ 2.60 GHz, GCC 14.2.0, November 2026. LZ5 1.5.0 ran
 in the same harness, interleaved level by level (three rounds, median speed). The figures
 are from lz5-ex 1.5.5; levels 4-15 and the decoder loop are unchanged since 1.5.2, and the
-codec is unchanged in 1.5.6 and 1.5.7. Other
+compressed bytes are unchanged up to 1.5.8. Other
 compressors, per-level 1.5.0 figures and the scripts are in [Benchmarks][wBench].
 
 ## Library

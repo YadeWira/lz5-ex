@@ -1,3 +1,17 @@
+lz5-ex v1.5.8
+Crash fix for 32-bit builds. The format, the library API and every compressed
+byte are unchanged.
+
+Library:
+- the level 0 compressor could read an empty entry of its hash table (a NULL
+  pointer) and crash, on 32-bit builds, when the input buffer lay below the 4 MB
+  address, which happens on 32-bit Windows. It takes an input of 64 KB or more.
+  Affected: LZ5_compress_default(), LZ5_compress_fast() and its _extState form,
+  LZ5_compress_destSize() and level 0 frames; levels 1-15 and 64-bit builds are
+  not. Inherited from LZ5 1.5.0 and present in every earlier lz5-ex release.
+  Found by the Windows 7 test of the 1.5.7 x86 binary; tests/test_low_address.c
+  reproduces it on Linux.
+
 lz5-ex v1.5.7
 Correctness and safety release. The format, the library API and every compressed
 byte are unchanged.

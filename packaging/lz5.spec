@@ -8,7 +8,7 @@
 #   liblz5-devel  headers + pkg-config       (BSD)
 
 Name:           lz5
-Version:        1.5.7
+Version:        1.5.8
 Release:        1%{?dist}
 Summary:        Fast and efficient LZ5 compression library
 
@@ -71,6 +71,9 @@ make -C programs DESTDIR=%{buildroot} PREFIX=/usr install
 %{_includedir}/lz5*.h
 
 %changelog
+* Wed Dec 23 2026 LZ5 maintainers <lz5@example.org> - 1.5.8-1
+- Fix a crash of the level 0 compressor on 32-bit builds with input below the
+  4 MB address. Format, API and compressed bytes unchanged. See NEWS.
 * Wed Dec 23 2026 LZ5 maintainers <lz5@example.org> - 1.5.7-1
 - Correctness and safety release: `t` never writes, decode limits on every frame,
   offset 0 and bad frame headers rejected, skippable frames as a loop, atomic
